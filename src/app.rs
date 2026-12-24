@@ -28,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::anim::{self, Fades, Spring, Tween};
 use crate::com::{self, DropAction, DropHooks, DropInfo};
 use crate::folders;
+use crate::group::{self, Group, GroupBy};
 use crate::gfx::{Bitmap, Gfx, Rect};
 use crate::images::Images;
 use crate::input::{EditKey, TextInput};
@@ -69,6 +70,8 @@ pub const ROW: f32 = 34.0;
 /// A folder on the way to the open one, in the sidebar.
 pub const BRANCH: f32 = 30.0;
 pub const FOOTER: f32 = 30.0;
+/// A group's heading among the files.
+pub const GROUP: f32 = 36.0;
 /// Room under the last row, so the action bar never covers it.
 pub const TAIL: f32 = 60.0;
 
@@ -95,6 +98,8 @@ pub enum Hit {
     Resize(usize),
     Thumb,
     Track,
+    /// The heading of a group of files.
+    Group(usize),
     Menu(usize),
     /// Swallows clicks without doing anything.
     Shield,
@@ -147,6 +152,10 @@ pub enum Cmd {
     AutoUpdate,
     CheckUpdates,
     SortMenu,
+    GroupMenu,
+    GroupBy(GroupBy),
+    /// Opens or collapses all groups.
+    OpenGroups(bool),
     ThemeMenu,
     LimitMenu,
     /// The most tabs; 0 for no limit.
@@ -266,6 +275,11 @@ pub struct Tab {
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
     pub scroll: Spring,
+    /// Shown as a grid rather than a list.
+    pub grid: bool,
+    pub groups: Rc<[Group]>,
+    /// The collapsed groups.
+    closed: HashSet<String>,
     pub filter: String,
     /// Showing results from subfolders rather than one folder.
     pub results: bool,
@@ -289,6 +303,10 @@ impl Tab {
             None if self.is_pc() => "This PC".into(),
             None => self.path.to_string_lossy().trim_end_matches('\\').to_string(),
         }
+    }
+    /// Every file here, also those in collapsed groups.
+    pub fn count(&self) -> usize {
+        if self.groups.is_empty() { self.shown.len() } else { self.groups.iter().map(|g| g.total).sum() }
     }
     pub fn entry(&self, row: usize) -> Option<&Entry> {
         self.entries.get(*self.shown.get(row)?)
@@ -390,23 +408,96 @@ pub struct Band {
 }
 
 /// Where rows go, for the current window size and view.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Geometry {
     pub view: Rect,
     pub cols: usize,
     pub cell: (f32, f32),
     pub list: bool,
+    /// Empty when the files aren't grouped.
+    pub groups: Rc<[Group]>,
 }
 
 impl Geometry {
     /// Position of a row, before scrolling.
     pub fn cell_at(&self, row: usize) -> Rect {
-        let (c, r) = ((row % self.cols) as f32, (row / self.cols) as f32);
-        let pad = if self.list { 0.0 } else { 10.0 };
-        Rect::new(self.view.x + pad + c * self.cell.0, self.view.y + pad + r * self.cell.1, self.cell.0, self.cell.1)
+        let (mut first, mut top) = (0, 0.0);
+        for g in self.groups.iter() {
+            (first, top) = (g.rows.start, top + GROUP);
+            if g.rows.contains(&row) {
+                break;
+            }
+            top += self.lines(g.rows.len());
+        }
+        let (c, r) = (((row - first) % self.cols) as f32, ((row - first) / self.cols) as f32);
+        let pad = self.pad();
+        Rect::new(self.view.x + pad + c * self.cell.0, self.view.y + pad + top + r * self.cell.1, self.cell.0, self.cell.1)
     }
     pub fn height(&self, count: usize) -> f32 {
-        count.div_ceil(self.cols) as f32 * self.cell.1 + TAIL
+        self.groups.len() as f32 * GROUP + self.groups.iter().map(|g| self.lines(g.rows.len())).sum::<f32>()
+            + if self.groups.is_empty() { self.lines(count) } else { 0.0 } + TAIL
+    }
+    fn pad(&self) -> f32 {
+        if self.list { 0.0 } else { 10.0 }
+    }
+    /// The height of this many files.
+    fn lines(&self, count: usize) -> f32 {
+        count.div_ceil(self.cols) as f32 * self.cell.1
+    }
+    /// The headings, before scrolling.
+    pub fn heads(&self) -> Vec<Rect> {
+        let mut y = self.view.y + self.pad();
+        let place = |g: &Group| {
+            let r = Rect::new(self.view.x, y, self.view.w, GROUP);
+            y += GROUP + self.lines(g.rows.len());
+            r
+        };
+        self.groups.iter().map(place).collect()
+    }
+    /// Rows that may be between two heights, before scrolling.
+    pub fn rows_between(&self, top: f32, bottom: f32, count: usize) -> std::ops::Range<usize> {
+        let line = |y: f32| (y / self.cell.1).floor().max(0.0) as usize;
+        let part = |y: f32, rows: &std::ops::Range<usize>| {
+            let first = rows.start + line(top - y).saturating_sub(1) * self.cols;
+            let last = rows.start + (line(bottom - y) + 2) * self.cols;
+            first.min(rows.end)..last.min(rows.end)
+        };
+        if self.groups.is_empty() {
+            return part(self.view.y + self.pad(), &(0..count));
+        }
+        let (mut first, mut last) = (count, 0);
+        for (head, g) in self.heads().iter().zip(self.groups.iter()) {
+            let y = head.bottom();
+            if y <= bottom && y + self.lines(g.rows.len()) >= top && !g.rows.is_empty() {
+                let rows = part(y, &g.rows);
+                (first, last) = (first.min(rows.start), last.max(rows.end));
+            }
+        }
+        first..last.max(first)
+    }
+    /// The row a line up or down from this one, or the same at the end.
+    fn vertical(&self, row: usize, down: bool, count: usize) -> usize {
+        let Some(at) = self.groups.iter().position(|g| g.rows.contains(&row)) else {
+            let to = if down { row + self.cols } else { row.wrapping_sub(self.cols) };
+            return if to < count { to } else { row };
+        };
+        let rows = &self.groups[at].rows;
+        let (line, col) = ((row - rows.start) / self.cols, (row - rows.start) % self.cols);
+        let last = (rows.len() - 1) / self.cols;
+        let full = |g: &&Group| !g.rows.is_empty();
+        if down && line < last {
+            (row + self.cols).min(rows.end - 1)
+        } else if down {
+            self.groups[at + 1..].iter().find(full).map_or(row, |g| (g.rows.start + col).min(g.rows.end - 1))
+        } else if line > 0 {
+            row - self.cols
+        } else {
+            let above = self.groups[..at].iter().rev().find(full);
+            above.map_or(row, |g| {
+                let line = (g.rows.len() - 1) / self.cols;
+                (g.rows.start + line * self.cols + col).min(g.rows.end - 1)
+            })
+        }
     }
 }
 
@@ -483,6 +574,8 @@ pub struct App {
     pub tab_pill: (Spring, Spring),
     /// How far the tabs are scrolled when they don't all fit.
     pub tab_scroll: Spring,
+    /// The group being folded, and how far those below still have to go.
+    pub fold: (usize, Spring),
     /// The tab that was last scrolled into view.
     tab_seen: u64,
     /// Set by the view when an image is still fading in.
@@ -806,6 +899,7 @@ impl App {
             side_scroll: Spring::new(0.0),
             tab_pill: (Spring::new(0.0), Spring::new(0.0)),
             tab_scroll: Spring::new(0.0),
+            fold: (0, Spring::new(0.0)),
             quick: Vec::new(),
             tab_seen: 0,
             fading_images: false,
@@ -886,7 +980,7 @@ impl App {
         moving |= self.menu_in.tick(dt);
         moving |= self.side_pill.tick(dt);
         moving |= self.side_scroll.tick(dt) | self.tree.tick(dt) | self.side_pill_h.tick(dt);
-        moving |= self.tab_pill.0.tick(dt) | self.tab_pill.1.tick(dt) | self.tab_scroll.tick(dt);
+        moving |= self.tab_pill.0.tick(dt) | self.tab_pill.1.tick(dt) | self.tab_scroll.tick(dt) | self.fold.1.tick(dt);
         for tab in &mut self.tabs {
             moving |= tab.scroll.tick(dt) | tab.x.tick(dt) | tab.w.tick(dt);
         }
@@ -924,11 +1018,12 @@ impl App {
     pub fn geometry(&self) -> Geometry {
         let card = self.card();
         let pc = self.tab().is_pc();
-        let list = !pc && !self.settings.grid;
+        let list = !pc && !self.tab().grid;
+        let groups = self.tab().groups.clone();
         let head = if list { HEADER } else { 0.0 };
         let view = Rect::new(card.x, card.y + head, card.w, (card.h - head - FOOTER).max(1.0));
         if list {
-            return Geometry { view, cols: 1, cell: (view.w, ROW), list };
+            return Geometry { view, cols: 1, cell: (view.w, ROW), list, groups };
         }
         let zoom = self.settings.zoom as f32;
         let (w, h) = if pc { (270.0, 96.0) } else { (zoom + 36.0, zoom + 58.0) };
@@ -936,7 +1031,7 @@ impl App {
         let cols = ((room / w) as usize).max(1);
         // Share the leftover space, so the grid always reaches both edges.
         let w = if pc { (room / cols as f32).min(340.0) } else { room / cols as f32 };
-        Geometry { view, cols, cell: (w, h), list }
+        Geometry { view, cols, cell: (w, h), list, groups }
     }
 
     /// Visible columns as (key, left edge, width); the name takes the rest.
@@ -1007,8 +1102,7 @@ impl App {
     }
 
     pub fn kind(&mut self, ext: &str, is_dir: bool) -> Rc<Kind> {
-        let key = (ext.to_string(), is_dir);
-        self.kinds.entry(key).or_insert_with(|| Rc::new(shell::kind(ext, is_dir))).clone()
+        kind_of(&mut self.kinds, ext, is_dir)
     }
 
     pub fn label_of(&mut self, tab: usize, index: usize) -> String {
@@ -1056,7 +1150,7 @@ impl App {
             WM_GETMINMAXINFO => {
                 let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
                 let s = self.scale;
-                info.ptMinTrackSize = POINT { x: (640.0 * s) as i32, y: (420.0 * s) as i32 };
+                info.ptMinTrackSize = POINT { x: (640.0 * s) as i32, y: (460.0 * s) as i32 };
             }
             WM_DPICHANGED => {
                 self.scale = (wp & 0xFFFF) as f32 / 96.0;
@@ -1532,6 +1626,7 @@ impl App {
                 self.open_side(i);
             }
             Some(Hit::SideTree) => self.show_tree(!self.settings.tree),
+            Some(Hit::Group(i)) => self.fold_group(i),
             Some(Hit::Header(key)) => self.command(Cmd::Sort(key)),
             Some(Hit::Menu(i)) => self.choose(i),
             _ => {}
@@ -1543,7 +1638,7 @@ impl App {
             return self.close_menu();
         }
         if ctrl {
-            if self.settings.grid && !self.tab().is_pc() {
+            if self.tab().grid && !self.tab().is_pc() {
                 let zoom = self.settings.zoom as f32 + turns * 16.0;
                 self.settings.zoom = (zoom as u32).clamp(64, 200);
                 self.settings.save();
@@ -1585,13 +1680,8 @@ impl App {
         let Some(band) = &self.band else { return };
         let area = band.rect();
         let g = self.geometry();
-        // Only rows level with the band can be touched by it.
-        let line = |y: f32| ((y - g.view.y) / g.cell.1).floor().max(0.0) as usize;
-        let count = self.tab().shown.len();
-        let first = (line(area.y).saturating_sub(1) * g.cols).min(count);
-        let last = ((line(area.bottom()) + 1) * g.cols).min(count);
         let mut selected = band.base.clone();
-        for row in first..last {
+        for row in g.rows_between(area.y, area.bottom(), self.tab().shown.len()) {
             if g.cell_at(row).intersects(&area) {
                 if let Some(e) = self.tab().entry(row) {
                     selected.insert(e.wide().clone());
@@ -1945,9 +2035,7 @@ impl App {
                 self.click_row(from, ctrl, shift);
                 return true;
             }
-            VK_UP => from.checked_sub(g.cols).unwrap_or(from),
-            VK_DOWN if from + g.cols < count => from + g.cols,
-            VK_DOWN => from,
+            VK_UP | VK_DOWN => g.vertical(from, key == VK_DOWN, count),
             VK_LEFT if !g.list => from.saturating_sub(1),
             VK_RIGHT if !g.list => (from + 1).min(count - 1),
             VK_HOME => 0,
@@ -2178,6 +2266,14 @@ impl App {
                 ];
                 self.open_menu(items, p, None);
             }
+            Some(Hit::Group(_)) => {
+                let closed = self.tab().closed.len();
+                let items = vec![
+                    enabled(item("\u{E70E}", "Collapse all groups", "", Cmd::OpenGroups(false)), closed < self.tab().groups.len()),
+                    enabled(item("\u{E70D}", "Expand all groups", "", Cmd::OpenGroups(true)), closed > 0),
+                ];
+                self.open_menu(items, p, None);
+            }
             Some(Hit::Row(_) | Hit::Blank) => self.file_menu(p),
             _ => {}
         }
@@ -2247,6 +2343,10 @@ impl App {
         let theme = THEMES.iter().find(|(t, _)| *t == s.theme).map_or("", |(_, l)| l);
         let limit = if s.max_tabs == 0 { "No limit".into() } else { s.max_tabs.to_string() };
         items.push(item("\u{E8CB}", &format!("Sort by: {sort}\u{2026}"), "", Cmd::SortMenu));
+        let by = self.group_of(&self.tab().path);
+        let by = GROUPS.iter().find(|(g, _)| *g == by).map_or("", |(_, l)| l);
+        let group = item("\u{E8FD}", &format!("Group by: {by}\u{2026}"), "", Cmd::GroupMenu);
+        items.push(enabled(group, !self.tab().is_pc()));
         items.push(item("\u{E790}", &format!("Theme: {theme}\u{2026}"), "", Cmd::ThemeMenu));
         items.push(item("\u{E8A9}", &format!("Tab limit: {limit}\u{2026}"), "", Cmd::LimitMenu));
         items.push(MenuItem::Line);
@@ -2261,6 +2361,10 @@ impl App {
         let s = &self.settings;
         let items = match cmd {
             Cmd::SortMenu => SORTS.iter().map(|&(k, l)| checked(item("", l, "", Cmd::Sort(k)), s.sort == k)).collect(),
+            Cmd::GroupMenu => {
+                let by = self.group_of(&self.tab().path);
+                GROUPS.iter().map(|&(g, l)| checked(item("", l, "", Cmd::GroupBy(g)), by == g)).collect()
+            }
             Cmd::ThemeMenu => THEMES.iter().map(|&(t, l)| checked(item("", l, "", Cmd::Theme(t)), s.theme == t)).collect(),
             _ => {
                 let label = |n: usize| if n == 0 { "No limit".into() } else { format!("Up to {n} tabs") };
@@ -2333,14 +2437,23 @@ impl App {
                 self.file_menu(at);
             }
             Cmd::ToggleView => {
-                self.command(if self.settings.grid { Cmd::ListView } else { Cmd::GridView })
+                self.command(if self.tab().grid { Cmd::ListView } else { Cmd::GridView })
             }
-            Cmd::ListView | Cmd::GridView => {
+            Cmd::ListView | Cmd::GridView if !pc => {
                 let grid = cmd == Cmd::GridView;
-                if self.settings.grid != grid {
+                if self.tab().grid != grid {
                     self.finish_rename(true);
-                    self.settings.grid = grid;
-                    self.settings.save();
+                    let s = &mut self.settings;
+                    s.take_shared();
+                    s.grids.retain(|p| !same_path(p, &here));
+                    if grid {
+                        s.grids.insert(0, here.clone());
+                        s.grids.truncate(200);
+                    }
+                    s.save_all();
+                    for tab in self.tabs.iter_mut().filter(|t| same_path(&t.path, &here)) {
+                        tab.grid = grid;
+                    }
                     self.enter = Tween::start(0.24);
                     self.enter_from = (0.0, 10.0);
                     self.scroll_to(0.0, true);
@@ -2516,7 +2629,31 @@ impl App {
                     self.say("Windows didn't allow that change.", true);
                 }
             }
-            Cmd::SortMenu | Cmd::ThemeMenu | Cmd::LimitMenu => self.choice_menu(cmd),
+            Cmd::SortMenu | Cmd::GroupMenu | Cmd::ThemeMenu | Cmd::LimitMenu => self.choice_menu(cmd),
+            Cmd::GroupBy(by) if !pc => {
+                let s = &mut self.settings;
+                s.take_shared();
+                s.groups.retain(|(p, _)| !same_path(p, &here));
+                if by != self.group_of(&here) {
+                    self.settings.groups.insert(0, (here.clone(), by));
+                    self.settings.groups.truncate(200);
+                }
+                self.settings.save_all();
+                for i in 0..self.tabs.len() {
+                    if same_path(&self.tabs[i].path, &here) {
+                        self.keep_focus(i, |t| t.closed.clear());
+                    }
+                }
+                self.scroll_to(0.0, true);
+                self.enter = Tween::start(0.18);
+                self.enter_from = (0.0, 6.0);
+            }
+            Cmd::OpenGroups(open) => {
+                let all = self.tab().groups.iter().map(|g| g.label.clone()).collect();
+                self.keep_focus(self.active, |t| t.closed = if open { HashSet::new() } else { all });
+                self.enter = Tween::start(0.18);
+                self.enter_from = (0.0, 6.0);
+            }
             Cmd::Limit(n) => {
                 self.settings.max_tabs = n;
                 self.settings.save();
@@ -2665,7 +2802,7 @@ impl App {
                 let path = self.tabs.iter().find(|t| t.id == id)?.path.clone();
                 (path, Some(Hit::Tab(id)))
             }
-            Some(Hit::Blank) => (self.tab().path.clone(), Some(Hit::Blank)),
+            Some(Hit::Blank | Hit::Group(_)) => (self.tab().path.clone(), Some(Hit::Blank)),
             _ => (PathBuf::new(), None),
         };
         let same_drive = |a: &Path, b: &Path| a.components().next() == b.components().next();
@@ -2760,6 +2897,9 @@ impl App {
             back: Vec::new(),
             forward: Vec::new(),
             scroll: Spring::new(0.0),
+            grid: false,
+            groups: Rc::new([]),
+            closed: HashSet::new(),
             filter: String::new(),
             results: false,
             searching: None,
@@ -2805,6 +2945,7 @@ impl App {
         self.active = at;
         self.band = None;
         self.press = None;
+        self.fold.1.jump(0.0);
         self.set_focus(Focus::List);
         let filter = self.tab().filter.clone();
         self.fields[SEARCH].set(&filter);
@@ -3092,12 +3233,24 @@ impl App {
             tab.anchor = None;
             tab.selected.clear();
             tab.filter.clear();
+            tab.closed.clear();
             tab.scroll.jump(0.0);
             self.images.forget();
         }
         self.rebuild(at);
         if at == self.active && !same {
             unsafe { SetTimer(self.hwnd, TIMER_VISIT, 3000, None) };
+        }
+
+        // Not in a collapsed group, please.
+        let tab = &self.tabs[at];
+        let hidden = |p: &PathBuf| {
+            let name = p.strip_prefix(&tab.path).ok().and_then(|p| p.components().next());
+            let name: Option<Name> = name.map(|n| to_wide(n.as_os_str()).into());
+            name.is_some_and(|n| tab.row_of(&n).is_none())
+        };
+        if !tab.closed.is_empty() && select.iter().chain(&self.rename_next).any(hidden) {
+            self.keep_focus(at, |t| t.closed.clear());
         }
 
         // The wanted file, or the folder here that contains it.
@@ -3213,11 +3366,55 @@ impl App {
         tab.focus = name.and_then(|n| tab.row_of(&n));
     }
 
+    /// How this folder's files are grouped. Downloads is about what is new.
+    fn group_of(&self, path: &Path) -> GroupBy {
+        let downloads = || self.places.iter().any(|p| p.mood == Mood::Downloads && same_path(&p.path, path));
+        let chosen = self.settings.groups.iter().find(|(p, _)| same_path(p, path)).map(|(_, by)| *by);
+        chosen.unwrap_or_else(|| if downloads() { GroupBy::Date } else { GroupBy::None })
+    }
+
+    /// Collapses or opens a group; what follows glides to its new place.
+    fn fold_group(&mut self, i: usize) {
+        let Some(label) = self.tab().groups.get(i).map(|g| g.label.clone()) else { return };
+        let before = self.geometry().height(0);
+        self.keep_focus(self.active, |t| {
+            if !t.closed.remove(&label) {
+                t.closed.insert(label);
+            }
+        });
+        let g = self.geometry();
+        let by = (before - g.height(0)).clamp(-g.view.h, g.view.h);
+        self.fold.0 = i;
+        self.fold.1.jump(by);
+        self.fold.1.set(0.0);
+        self.redraw();
+    }
+
     /// Recomputes which entries are shown after a change of any kind.
     fn rebuild(&mut self, at: usize) {
+        let by = self.group_of(&self.tabs[at].path);
+        let grid = self.settings.grids.iter().any(|p| same_path(p, &self.tabs[at].path));
+        self.tabs[at].grid = grid;
         let tab = &mut self.tabs[at];
         let filter = if tab.results { "" } else { &tab.filter };
         tab.shown = model::visible(&tab.entries, filter, self.settings.show_hidden || tab.is_pc());
+        let mut groups = Vec::new();
+        if by != GroupBy::None && !tab.is_pc() {
+            let dates = group::Dates::now();
+            let (entries, kinds) = (&tab.entries, &mut self.kinds);
+            let key = |i: usize| {
+                let e: &Entry = &entries[i];
+                match by {
+                    GroupBy::Date => dates.key(e.modified),
+                    GroupBy::Size => group::size_key(e.is_dir(), e.size),
+                    GroupBy::Name => group::name_key(&model::from_wide(e.last())),
+                    _ if e.is_dir() => (0, "Folders".into()),
+                    _ => (1, kind_of(kinds, &e.extension(), false).label.clone()),
+                }
+            };
+            (tab.shown, groups) = group::arrange(std::mem::take(&mut tab.shown), key, &tab.closed);
+        }
+        tab.groups = groups.into();
         // Never leave something selected that can't be seen.
         if !tab.selected.is_empty() {
             let shown = tab.shown.iter().map(|&i| tab.entries[i].wide());
@@ -3228,7 +3425,7 @@ impl App {
         }
         if at == self.active {
             // Rows may have moved: ignore clicks on them until they are drawn again.
-            self.hits.retain(|(_, h)| !matches!(h, Hit::Row(_) | Hit::Blank));
+            self.hits.retain(|(_, h)| !matches!(h, Hit::Row(_) | Hit::Blank | Hit::Group(_)));
             let y = self.tab().scroll.target();
             if y > self.max_scroll() {
                 self.scroll_to(y, false);
@@ -3299,10 +3496,8 @@ impl App {
         if list.is_empty() {
             return;
         }
-        // Another window may have changed them since.
-        let disk = Settings::load();
         let s = &mut self.settings;
-        (s.pins, s.pin_files) = (disk.pins, disk.pin_files);
+        s.take_shared();
         for (path, file) in list {
             let to = if file { &mut s.pin_files } else { &mut s.pins };
             if on && !to.contains(&path) {
@@ -3319,13 +3514,11 @@ impl App {
 
     /// Picks up what other windows changed.
     fn reload_side(&mut self) {
-        let disk = Settings::load();
-        let s = &mut self.settings;
-        if (&s.pins, &s.pin_files) != (&disk.pins, &disk.pin_files) {
-            (s.pins, s.pin_files) = (disk.pins, disk.pin_files);
-            if !self.tabs.is_empty() {
-                self.folder_shown();
+        if self.settings.take_shared() && !self.tabs.is_empty() {
+            for i in 0..self.tabs.len() {
+                self.keep_focus(i, |_| ());
             }
+            self.folder_shown();
         }
         if self.settings.quick {
             self.ask_quick(quick::list);
@@ -3454,6 +3647,11 @@ impl App {
     }
 }
 
+fn kind_of(kinds: &mut HashMap<(String, bool), Rc<Kind>>, ext: &str, is_dir: bool) -> Rc<Kind> {
+    let key = (ext.to_string(), is_dir);
+    kinds.entry(key).or_insert_with(|| Rc::new(shell::kind(ext, is_dir))).clone()
+}
+
 impl Band {
     pub fn rect(&self) -> Rect {
         let (x, y) = (self.from.0.min(self.to.0), self.from.1.min(self.to.1));
@@ -3463,6 +3661,13 @@ impl Band {
 
 const SORTS: [(SortKey, &str); 4] =
     [(SortKey::Name, "Name"), (SortKey::Modified, "Date"), (SortKey::Type, "Type"), (SortKey::Size, "Size")];
+const GROUPS: [(GroupBy, &str); 5] = [
+    (GroupBy::None, "None"),
+    (GroupBy::Date, "Date"),
+    (GroupBy::Type, "Type"),
+    (GroupBy::Size, "Size"),
+    (GroupBy::Name, "Name"),
+];
 const THEMES: [(Theme, &str); 3] =
     [(Theme::Auto, "Match Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")];
 
@@ -3484,6 +3689,11 @@ fn new_images(hwnd: HWND) -> Images<Bitmap> {
     Images::new(move || unsafe {
         PostMessageW(raw as HWND, WM_IMAGES, 0, 0);
     })
+}
+
+/// Windows ignores case, and so may a typed address.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 fn is_gone(path: &Path) -> bool {
@@ -3525,4 +3735,62 @@ pub fn count(n: usize) -> String {
 fn plain(e: &std::io::Error) -> String {
     let text = e.to_string();
     text.split(" (os error").next().unwrap_or(&text).trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(cols: usize, sizes: &[usize]) -> (Geometry, usize) {
+        let mut at = 0;
+        let groups: Vec<Group> = sizes
+            .iter()
+            .map(|&n| {
+                at += n;
+                Group { label: String::new(), rows: at - n..at, total: n }
+            })
+            .collect();
+        let view = Rect::new(0.0, 100.0, 400.0, 300.0);
+        (Geometry { view, cols, cell: (400.0 / cols as f32, 50.0), list: cols == 1, groups: groups.into() }, at)
+    }
+
+    #[test]
+    fn grouped_rows_follow_their_headings() {
+        for cols in [1, 3, 4] {
+            // The third one is collapsed.
+            let (g, count) = grid(cols, &[5, 1, 0, 7]);
+            let heads = g.heads();
+            for (i, group) in g.groups.iter().enumerate() {
+                for row in group.rows.clone() {
+                    let cell = g.cell_at(row);
+                    assert!(cell.y >= heads[i].bottom() && heads.get(i + 1).is_none_or(|h| cell.bottom() <= h.y));
+                }
+            }
+            let end = g.cell_at(count - 1).bottom() - g.view.y - if cols == 1 { 0.0 } else { 10.0 };
+            assert_eq!(g.height(count), end + TAIL);
+            // Nothing on screen is ever skipped.
+            for top in (0..900).step_by(7) {
+                let (top, bottom) = (top as f32, top as f32 + 120.0);
+                let rows = g.rows_between(top, bottom, count);
+                for row in 0..count {
+                    let c = g.cell_at(row);
+                    assert!(rows.contains(&row) || c.bottom() <= top || c.y >= bottom, "{cols} {top} {row}");
+                }
+            }
+        }
+        let (plain, _) = grid(3, &[]);
+        assert_eq!(plain.rows_between(-500.0, 5000.0, 8), 0..8);
+        assert_eq!(plain.cell_at(4), Rect::new(10.0 + 400.0 / 3.0, 160.0, 400.0 / 3.0, 50.0));
+    }
+
+    #[test]
+    fn up_and_down_cross_groups() {
+        let (g, n) = grid(3, &[5, 1, 0, 7]);
+        let walk = |row, down| g.vertical(row, down, n);
+        assert_eq!([walk(1, true), walk(2, true), walk(4, true), walk(5, true)], [4, 4, 5, 6]);
+        assert_eq!([walk(6, false), walk(5, false), walk(4, false), walk(1, false)], [5, 3, 1, 1]);
+        assert_eq!([walk(10, true), walk(12, true)], [12, 12]);
+        let (g, _) = grid(3, &[]);
+        assert_eq!([g.vertical(1, false, 8), g.vertical(1, true, 8), g.vertical(6, true, 8)], [1, 4, 6]);
+    }
 }

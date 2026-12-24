@@ -160,6 +160,7 @@ impl App {
             ("\u{E74A}", Cmd::Up, !tab.is_pc()),
             ("\u{E72C}", Cmd::Refresh, true),
         ];
+        let pc = tab.is_pc();
         let mut x = GAP;
         for (glyph, cmd, on) in nav {
             self.icon_button(g, p, Rect::new(x, y, 36.0, h), glyph, Hit::Button(cmd), on, false);
@@ -168,12 +169,12 @@ impl App {
 
         // Right-hand side, from the edge inwards.
         let mut right = width - GAP;
-        let grid = self.settings.grid;
+        let grid = self.tab().grid;
         let buttons = [
             ("\u{E712}", Cmd::MoreMenu, true, false),
             ("\u{E8A0}", Cmd::Preview, true, self.settings.preview),
-            (if grid { "\u{E8FD}" } else { "\u{F0E2}" }, Cmd::ToggleView, true, false),
-            ("\u{E710}", Cmd::NewMenu, !self.tab().is_pc(), false),
+            (if grid { "\u{E8FD}" } else { "\u{F0E2}" }, Cmd::ToggleView, !pc, false),
+            ("\u{E710}", Cmd::NewMenu, !pc, false),
         ];
         for (glyph, cmd, on, lit) in buttons {
             right -= 36.0;
@@ -432,20 +433,39 @@ impl App {
         }
         let scroll = self.tab().scroll.value();
         let count = self.tab().shown.len();
-        let first = ((scroll / geo.cell.1).floor().max(0.0) as usize * geo.cols).saturating_sub(geo.cols);
-        let lines = (geo.view.h / geo.cell.1).ceil() as usize + 3;
-        for row in first..(first + lines * geo.cols).min(count) {
-            let cell = geo.cell_at(row).offset(0.0, -scroll);
-            if !cell.intersects(&geo.view) {
-                continue;
-            }
+        let (folding, slide) = (self.fold.0, self.fold.1.value());
+        let near = slide.abs();
+        let heads = geo.heads();
+        // Files of an opening group appear from under the next heading.
+        let below = heads.get(folding + 1).map_or(geo.cell_at(count).y, |r| r.y) - scroll + slide;
+        for row in geo.rows_between(geo.view.y + scroll - near, geo.view.bottom() + scroll + near, count) {
+            let group = geo.groups.iter().position(|g| g.rows.contains(&row)).unwrap_or(0);
+            let moved = if group > folding { slide } else { 0.0 };
+            let cell = geo.cell_at(row).offset(0.0, moved - scroll);
+            let opening = slide < 0.0 && group == folding;
+            let end = if opening { below.min(geo.view.bottom()) } else { geo.view.bottom() };
             // Only the part inside the list can be clicked.
             let top = cell.y.max(geo.view.y);
-            let bottom = cell.bottom().min(geo.view.bottom());
+            let bottom = cell.bottom().min(end);
+            if bottom <= top {
+                continue;
+            }
             self.add_hit(Rect::new(cell.x, top, cell.w, bottom - top), Hit::Row(row));
+            if opening {
+                g.push_clip(Rect::new(geo.view.x, geo.view.y, geo.view.w, end - geo.view.y), 0.0);
+            }
             self.paint_row(g, p, &geo, row, cell);
+            if opening {
+                g.pop_clip();
+            }
         }
-        if count == 0 {
+        for (i, r) in heads.into_iter().enumerate() {
+            let r = r.offset(0.0, if i > folding { slide } else { 0.0 } - scroll);
+            if r.intersects(&geo.view) {
+                self.paint_group(g, p, &geo, i, r);
+            }
+        }
+        if count == 0 && geo.groups.is_empty() {
             self.paint_empty(g, p, geo.view);
         }
         if let Some(band) = &self.band {
@@ -705,19 +725,40 @@ impl App {
         g.fill(r, w / 2.0, p.dim.alpha(0.35 + 0.3 * over));
     }
 
+    /// A group's heading: click it to collapse or open the group.
+    fn paint_group(&mut self, g: &Gfx, p: &Palette, geo: &Geometry, i: usize, r: Rect) {
+        let group = &geo.groups[i];
+        let hit = Hit::Group(i);
+        let row = r.inset_xy(6.0, 2.0);
+        self.glow(g, p, row, 8.0, &hit);
+        let open = !group.rows.is_empty();
+        let tint = p.dim.mix(p.accent, self.hovers.get(&hit));
+        let glyph = if open { "\u{E70D}" } else { "\u{E76C}" };
+        g.text(glyph, Rect::new(row.x + 6.0, row.y, 20.0, row.h), Font::IconSmall, tint, Align::Center);
+        let x = row.x + 32.0;
+        let room = row.right() - x - 60.0;
+        g.text(&group.label, Rect::new(x, row.y, room, row.h), Font::Strong, p.text, Align::Left);
+        let w = g.measure(&group.label, Font::Strong).min(room);
+        g.text(&group.total.to_string(), Rect::new(x + w + 8.0, row.y, 50.0, row.h), Font::Small, p.dim, Align::Left);
+        let line = x + w + 62.0;
+        g.fill(Rect::new(line, row.center().1, (row.right() - 14.0 - line).max(0.0), 1.0), 0.0, p.line);
+        let top = r.y.max(geo.view.y);
+        self.add_hit(Rect::new(r.x, top, r.w, r.bottom().min(geo.view.bottom()) - top), hit);
+    }
+
     fn paint_footer(&mut self, g: &Gfx, p: &Palette, card: Rect) {
         let y = card.bottom() - FOOTER;
         g.fill(Rect::new(card.x + 12.0, y, card.w - 24.0, 1.0), 0.0, p.line);
         let t = self.tab();
         let mut text = if t.results {
             let more = if t.searching.is_some() { "Searching\u{2026} " } else { "" };
-            format!("{more}{} found", count(t.shown.len()))
+            format!("{more}{} found", count(t.count()))
         } else if t.is_pc() && t.shown.len() == 1 {
             "1 drive".into()
         } else if t.is_pc() {
             format!("{} drives", t.shown.len())
         } else {
-            count(t.shown.len())
+            count(t.count())
         };
         if !t.selected.is_empty() {
             text += &format!("   \u{2022}   {} selected", t.selected.len());
@@ -817,7 +858,7 @@ impl App {
                 lines.push(("Size", model::format_size(self.selection_info.1)));
             } else {
                 title = self.tab().title();
-                lines.push(("Contains", count(self.tab().shown.len())));
+                lines.push(("Contains", count(self.tab().count())));
                 if let Some(free) = self.tab().free {
                     lines.push(("Free space", model::format_size(free)));
                 }
@@ -988,7 +1029,7 @@ impl App {
                 Cmd::Refresh => "Refresh  (F5)",
                 Cmd::NewTab => "New tab  (Ctrl+T)",
                 Cmd::NewMenu => "New folder or file",
-                Cmd::ToggleView if self.settings.grid => "Show as a list  (Ctrl+1)",
+                Cmd::ToggleView if self.tab().grid => "Show as a list  (Ctrl+1)",
                 Cmd::ToggleView => "Show as a grid  (Ctrl+2)",
                 Cmd::Preview => "Preview pane  (Alt+P)",
                 Cmd::MoreMenu => "View and settings",

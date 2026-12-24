@@ -13,7 +13,7 @@ Get either file from the [latest release](https://github.com/kgp-wtf/ledge/relea
 - **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
   and an uninstaller. It doesn't need administrator rights.
 - **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
-  a folder to open: `Ledge-1.3.0-Portable.exe "D:\some\folder"`.
+  a folder to open: `Ledge-1.4.0-Portable.exe "D:\some\folder"`.
 
 The files aren't signed, so Windows may say it protected your PC. If you trust
 this project, choose More info, then Run anyway. You can also build it yourself.
@@ -29,6 +29,11 @@ this project, choose More info, then Run anyway. You can also build it yourself.
 - **Open folders with Ledge** in the `...` menu makes Windows use Ledge for folders,
   drives and Win+E. It changes settings for your account only, and turning it off
   or uninstalling puts them back. Some apps still open Windows Explorer directly.
+- Folders open as a list with details. Switch one to a grid with Ctrl+2 and Ledge
+  remembers it for that folder only.
+- **Group by** in the `...` menu puts files under headings by date, type, size or name.
+  Click a heading to collapse it. Ledge remembers this for each folder; Downloads starts
+  grouped by date.
 - A window holds up to 8 tabs. Change that, or choose no limit, under **Tab limit** in
   the `...` menu. If tabs don't fit, the mouse wheel scrolls them. Right-click a tab to
   close all the others.
@@ -87,7 +92,7 @@ for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
 
 - `app.rs` state, input and commands; `view.rs` draws each frame
 - `gfx.rs`, `theme.rs`, `anim.rs` drawing, colours and motion
-- `model.rs`, `settings.rs`, `quick.rs`, `input.rs` plain data and logic
+- `model.rs`, `settings.rs`, `quick.rs`, `group.rs`, `input.rs` plain data and logic
 - `shell.rs`, `com.rs`, `images.rs`, `undo.rs`, `folders.rs`, `update.rs` everything that talks to Windows
 
 ## Licence

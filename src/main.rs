@@ -2,7 +2,7 @@
 //!
 //! - `app`: state, input and commands      - `view`: draws each frame
 //! - `gfx`, `theme`, `anim`: drawing, colours and motion
-//! - `model`, `settings`, `quick`, `input`: plain data and logic
+//! - `model`, `settings`, `quick`, `group`, `input`: plain data and logic
 //! - `shell`, `com`, `images`, `undo`, `folders`, `update`: everything that talks to Windows
 
 #![windows_subsystem = "windows"]
@@ -12,6 +12,7 @@ mod app;
 mod com;
 mod folders;
 mod gfx;
+mod group;
 mod images;
 mod input;
 mod model;

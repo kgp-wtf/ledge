@@ -84,7 +84,7 @@ impl Entry {
     pub fn name(&self) -> OsString {
         OsString::from_wide(&self.wide[..self.wide.len() - 1])
     }
-    fn last(&self) -> &[u16] {
+    pub fn last(&self) -> &[u16] {
         &self.wide[self.start..self.wide.len() - 1]
     }
     pub fn file_name(&self) -> String {

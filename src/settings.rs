@@ -6,6 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::group::GroupBy;
 use crate::model::SortKey;
 
 const MAX_PINS: usize = 200;
@@ -21,7 +22,6 @@ pub enum Theme {
 pub struct Settings {
     pub show_extensions: bool,
     pub show_hidden: bool,
-    pub grid: bool,
     pub zoom: u32,
     pub preview: bool,
     /// Whether the sidebar shows the way to the open folder.
@@ -34,6 +34,10 @@ pub struct Settings {
     /// Favorite folders, then favorite files.
     pub pins: Vec<PathBuf>,
     pub pin_files: Vec<PathBuf>,
+    /// Folders grouped in another way than they would be by default.
+    pub groups: Vec<(PathBuf, GroupBy)>,
+    /// Folders shown as a grid; the others are lists.
+    pub grids: Vec<PathBuf>,
     /// Whether the sidebar shows the folders used most.
     pub quick: bool,
     /// The most tabs in a window; 0 for no limit.
@@ -50,7 +54,6 @@ impl Default for Settings {
         Settings {
             show_extensions: false,
             show_hidden: false,
-            grid: false,
             zoom: 96,
             preview: false,
             tree: true,
@@ -60,6 +63,8 @@ impl Default for Settings {
             descending: false,
             pins: Vec::new(),
             pin_files: Vec::new(),
+            groups: Vec::new(),
+            grids: Vec::new(),
             quick: true,
             max_tabs: 8,
             columns: [150.0, 160.0, 84.0],
@@ -76,6 +81,13 @@ const SORTS: [(&str, SortKey); 4] = [
     ("modified", SortKey::Modified),
     ("type", SortKey::Type),
     ("size", SortKey::Size),
+];
+const GROUPS: [(&str, GroupBy); 5] = [
+    ("none", GroupBy::None),
+    ("date", GroupBy::Date),
+    ("type", GroupBy::Type),
+    ("size", GroupBy::Size),
+    ("name", GroupBy::Name),
 ];
 
 pub fn file() -> Option<PathBuf> {
@@ -96,10 +108,21 @@ impl Settings {
         }
     }
 
-    /// Favorites stay as they are on disk: another window may have changed them.
+    /// Favorites, groups and views stay as they are on disk: another window may have
+    /// changed them.
     pub fn save(&self) {
+        let mut s = self.clone();
+        s.take_shared();
+        s.save_all();
+    }
+
+    /// Picks up what all windows share. True if anything was different.
+    pub fn take_shared(&mut self) -> bool {
         let disk = Self::load();
-        Settings { pins: disk.pins, pin_files: disk.pin_files, ..self.clone() }.save_all();
+        let new = (disk.pins, disk.pin_files, disk.groups, disk.grids);
+        let same = (&self.pins, &self.pin_files, &self.groups, &self.grids) == (&new.0, &new.1, &new.2, &new.3);
+        (self.pins, self.pin_files, self.groups, self.grids) = new;
+        !same
     }
 
     pub fn save_all(&self) {
@@ -122,11 +145,10 @@ impl Settings {
         }
         let [a, b, c] = self.columns;
         let mut out = format!(
-            "show_extensions={}\nshow_hidden={}\ngrid={}\nzoom={}\npreview={}\ntree={}\ntheme={}\nupdates={}\nquick={}\nmax_tabs={}\n\
+            "show_extensions={}\nshow_hidden={}\nzoom={}\npreview={}\ntree={}\ntheme={}\nupdates={}\nquick={}\nmax_tabs={}\n\
              sort={}\ndescending={}\ncolumns={a},{b},{c}\nmaximized={}\n",
             self.show_extensions,
             self.show_hidden,
-            self.grid,
             self.zoom,
             self.preview,
             self.tree,
@@ -147,6 +169,12 @@ impl Settings {
         for pin in &self.pin_files {
             out += &format!("pin_file={}\n", escape(pin.as_os_str()));
         }
+        for path in &self.grids {
+            out += &format!("grid_folder={}\n", escape(path.as_os_str()));
+        }
+        for (path, by) in &self.groups {
+            out += &format!("group={} {}\n", name(&GROUPS, *by), escape(path.as_os_str()));
+        }
         out
     }
 
@@ -158,7 +186,6 @@ impl Settings {
             match key.trim() {
                 "show_extensions" => set_flag(&mut s.show_extensions, value),
                 "show_hidden" => set_flag(&mut s.show_hidden, value),
-                "grid" => set_flag(&mut s.grid, value),
                 "preview" => set_flag(&mut s.preview, value),
                 "quick" => set_flag(&mut s.quick, value),
                 "max_tabs" => {
@@ -201,10 +228,22 @@ impl Settings {
                             && size.contains(w) && size.contains(h)
                     });
                 }
-                "pin" | "pin_file" => {
+                "group" => {
+                    let Some((by, path)) = raw.split_once(' ') else { continue };
+                    let path = PathBuf::from(unescape(path));
+                    let by = GROUPS.iter().find(|(n, _)| *n == by.trim());
+                    if let Some((_, by)) = by.filter(|_| path.is_absolute() && s.groups.len() < MAX_PINS) {
+                        s.groups.push((path, *by));
+                    }
+                }
+                "pin" | "pin_file" | "grid_folder" => {
                     // Not trimmed: spaces can be part of a path.
                     let path = PathBuf::from(unescape(raw));
-                    let list = if key.trim() == "pin" { &mut s.pins } else { &mut s.pin_files };
+                    let list = match key.trim() {
+                        "pin" => &mut s.pins,
+                        "pin_file" => &mut s.pin_files,
+                        _ => &mut s.grids,
+                    };
                     if path.is_absolute() && !list.contains(&path) && list.len() < MAX_PINS {
                         list.push(path);
                     }
@@ -292,7 +331,6 @@ mod tests {
         Settings {
             show_extensions: true,
             show_hidden: true,
-            grid: true,
             zoom: 128,
             preview: true,
             tree: false,
@@ -300,6 +338,8 @@ mod tests {
             updates: false,
             quick: false,
             max_tabs: 0,
+            grids: vec![r"C:\Pictures 1%".into()],
+            groups: vec![(r"D:\a b\100%".into(), GroupBy::Date), (r"C:\".into(), GroupBy::None)],
             pin_files: vec![r"D:\notes 100%.txt".into()],
             sort: SortKey::Size,
             descending: true,
@@ -329,8 +369,8 @@ mod tests {
         assert_eq!(Settings::load(), sample());
         // Another window's settings leave the favorites alone.
         Settings::default().save();
-        let (pins, pin_files) = (sample().pins, sample().pin_files);
-        assert_eq!(Settings::load(), Settings { pins, pin_files, ..Settings::default() });
+        let Settings { pins, pin_files, groups, grids, .. } = sample();
+        assert_eq!(Settings::load(), Settings { pins, pin_files, groups, grids, ..Settings::default() });
         Settings::default().save_all(); // replaces the existing file
         assert_eq!(Settings::load(), Settings::default());
         assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1);
@@ -341,14 +381,14 @@ mod tests {
     fn tolerates_junk() {
         for text in ["", "\0\0\0", "====", "zoom", "zoom=\nzoom=-5\nzoom=1e9", "theme=pink\nsort=",
             "columns=1,2\ncolumns=NaN,100,100\ncolumns=inf,1,1", "window=1,2,3\nwindow=a,b,c,d",
-            "window=-32000,-32000,900,700", "window=0,0,0,0", "pin=\npin=relative\\x\npin=%", "grid=yes"]
+            "window=-32000,-32000,900,700", "window=0,0,0,0", "pin=\npin=relative\\x\npin=%", "group=\ngroup=date\ngroup=date x\ngroup=pink C:\\a", "tree=yes", "grid=true"]
         {
             assert_eq!(Settings::parse(text), Settings::default(), "{text:?}");
         }
         let s = Settings::parse(
-            "\u{FEFF}zoom = 5000 \r\ngrid= true\r\njunk\r\ncolumns=1, 100 ,9999\r\npin=C:\\a\r\npin=C:\\a\r\n",
+            "\u{FEFF}zoom = 5000 \r\nshow_hidden= true\r\njunk\r\ncolumns=1, 100 ,9999\r\npin=C:\\a\r\npin=C:\\a\r\n",
         );
-        assert_eq!((s.zoom, s.grid, s.columns), (200, true, [60.0, 100.0, 400.0]));
+        assert_eq!((s.zoom, s.show_hidden, s.columns), (200, true, [60.0, 100.0, 400.0]));
         assert_eq!(s.pins, [PathBuf::from(r"C:\a")]);
         assert_eq!(Settings::parse("zoom=1").zoom, 64);
     }
@@ -357,8 +397,8 @@ mod tests {
     fn survives_bad_files() {
         let d = temp("bad");
         let f = d.join("s.txt");
-        std::fs::write(&f, [0xFF, 0xFE, 0, 10, b'g', b'r', b'i', b'd', b'=', b't', b'r', b'u', b'e', 10, 0xC3]).unwrap();
-        assert!(Settings::load_from(&f).grid);
+        std::fs::write(&f, b"\xFF\xFE\0\nshow_hidden=true\n\xC3").unwrap();
+        assert!(Settings::load_from(&f).show_hidden);
         assert_eq!(Settings::load_from(&d), Settings::default()); // a folder
         assert!(replace(&d, "x").is_err());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
