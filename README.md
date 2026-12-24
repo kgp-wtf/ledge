@@ -13,7 +13,7 @@ Get either file from the [latest release](https://github.com/kgp-wtf/ledge/relea
 - **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
   and an uninstaller. It doesn't need administrator rights.
 - **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
-  a folder to open: `Ledge-1.2.0-Portable.exe "D:\some\folder"`.
+  a folder to open: `Ledge-1.3.0-Portable.exe "D:\some\folder"`.
 
 The files aren't signed, so Windows may say it protected your PC. If you trust
 this project, choose More info, then Run anyway. You can also build it yourself.
@@ -29,7 +29,8 @@ this project, choose More info, then Run anyway. You can also build it yourself.
 - **Open folders with Ledge** in the `...` menu makes Windows use Ledge for folders,
   drives and Win+E. It changes settings for your account only, and turning it off
   or uninstalling puts them back. Some apps still open Windows Explorer directly.
-- With many tabs open, turn the mouse wheel over them to scroll. Right-click a tab to
+- A window holds up to 8 tabs. Change that, or choose no limit, under **Tab limit** in
+  the `...` menu. If tabs don't fit, the mouse wheel scrolls them. Right-click a tab to
   close all the others.
 - **Ledge updates itself.** About once a day it asks GitHub for the newest release,
   checks the download's SHA-256 and replaces its own file. Open windows carry on, and
@@ -37,8 +38,12 @@ this project, choose More info, then Run anyway. You can also build it yourself.
   you'd rather not. A portable file keeps its name, whatever version it is.
 - The sidebar shows the free space on each drive, and the way to the open folder
   below the place it is in. Click the arrow to hide or show that.
-- Right-click a folder to pin it to the sidebar. "Show Windows menu" opens the
-  full classic menu with entries from other programs.
+- **Favorites:** press Ctrl+D to add the selected files or folders, or the open folder,
+  to the sidebar. Press it again to remove them.
+- **Quick access** shows the five folders you use most, counting those open for a few
+  seconds. The list stays on your PC in `%LOCALAPPDATA%\Ledge\quick-access.txt`.
+  Turning it off in the `...` menu deletes it.
+- "Show Windows menu" opens the full classic menu with entries from other programs.
 - Undo remembers the last 50 actions until you close the window. It never replaces
   a file, and copies it takes back go to the Recycle Bin. Permanent deletes,
   replaced or merged files, and actions from the Windows menu or other programs
@@ -67,6 +72,7 @@ this project, choose More info, then Run anyway. You can also build it yourself.
 | Ctrl+Shift+N / Ctrl+Shift+C | New folder / copy path |
 | Ctrl+Shift+E / Ctrl+H | File name extensions / hidden files |
 | Ctrl+1, Ctrl+2, Ctrl+wheel | List, grid, thumbnail size |
+| Ctrl+D | Add to or remove from favorites |
 | Alt+P / Alt+Enter / F5 | Preview pane / properties / refresh |
 
 ## Building
@@ -81,7 +87,7 @@ for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
 
 - `app.rs` state, input and commands; `view.rs` draws each frame
 - `gfx.rs`, `theme.rs`, `anim.rs` drawing, colours and motion
-- `model.rs`, `settings.rs`, `input.rs` plain data and logic
+- `model.rs`, `settings.rs`, `quick.rs`, `input.rs` plain data and logic
 - `shell.rs`, `com.rs`, `images.rs`, `undo.rs`, `folders.rs`, `update.rs` everything that talks to Windows
 
 ## Licence

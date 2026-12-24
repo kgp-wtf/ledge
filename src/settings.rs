@@ -31,7 +31,13 @@ pub struct Settings {
     pub updates: bool,
     pub sort: SortKey,
     pub descending: bool,
+    /// Favorite folders, then favorite files.
     pub pins: Vec<PathBuf>,
+    pub pin_files: Vec<PathBuf>,
+    /// Whether the sidebar shows the folders used most.
+    pub quick: bool,
+    /// The most tabs in a window; 0 for no limit.
+    pub max_tabs: usize,
     /// Widths: modified, type, size.
     pub columns: [f32; 3],
     /// x, y, width, height.
@@ -53,6 +59,9 @@ impl Default for Settings {
             sort: SortKey::Name,
             descending: false,
             pins: Vec::new(),
+            pin_files: Vec::new(),
+            quick: true,
+            max_tabs: 8,
             columns: [150.0, 160.0, 84.0],
             window: None,
             maximized: false,
@@ -87,9 +96,15 @@ impl Settings {
         }
     }
 
+    /// Favorites stay as they are on disk: another window may have changed them.
     pub fn save(&self) {
+        let disk = Self::load();
+        Settings { pins: disk.pins, pin_files: disk.pin_files, ..self.clone() }.save_all();
+    }
+
+    pub fn save_all(&self) {
         if let Some(f) = file() {
-            let _ = self.save_to(&f);
+            let _ = replace(&f, &self.to_text());
         }
     }
 
@@ -101,30 +116,13 @@ impl Settings {
         Self::parse(&String::from_utf8_lossy(&bytes))
     }
 
-    /// Writes a new file and swaps it in, so a crash can't leave half a file.
-    fn save_to(&self, path: &Path) -> io::Result<()> {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut temp = path.as_os_str().to_owned();
-        let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        temp.push(format!(".{}-{n}.tmp", std::process::id()));
-        let result = std::fs::write(&temp, self.to_text())
-            .and_then(|()| std::fs::rename(&temp, path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        result
-    }
-
     fn to_text(&self) -> String {
         fn name<T: PartialEq>(list: &[(&'static str, T)], value: T) -> &'static str {
             list.iter().find(|(_, v)| *v == value).map_or("", |(n, _)| *n)
         }
         let [a, b, c] = self.columns;
         let mut out = format!(
-            "show_extensions={}\nshow_hidden={}\ngrid={}\nzoom={}\npreview={}\ntree={}\ntheme={}\nupdates={}\n\
+            "show_extensions={}\nshow_hidden={}\ngrid={}\nzoom={}\npreview={}\ntree={}\ntheme={}\nupdates={}\nquick={}\nmax_tabs={}\n\
              sort={}\ndescending={}\ncolumns={a},{b},{c}\nmaximized={}\n",
             self.show_extensions,
             self.show_hidden,
@@ -134,6 +132,8 @@ impl Settings {
             self.tree,
             name(&THEMES, self.theme),
             self.updates,
+            self.quick,
+            self.max_tabs,
             name(&SORTS, self.sort),
             self.descending,
             self.maximized,
@@ -143,6 +143,9 @@ impl Settings {
         }
         for pin in &self.pins {
             out += &format!("pin={}\n", escape(pin.as_os_str()));
+        }
+        for pin in &self.pin_files {
+            out += &format!("pin_file={}\n", escape(pin.as_os_str()));
         }
         out
     }
@@ -157,6 +160,12 @@ impl Settings {
                 "show_hidden" => set_flag(&mut s.show_hidden, value),
                 "grid" => set_flag(&mut s.grid, value),
                 "preview" => set_flag(&mut s.preview, value),
+                "quick" => set_flag(&mut s.quick, value),
+                "max_tabs" => {
+                    if let Ok(v) = value.parse::<usize>() {
+                        s.max_tabs = v.min(1000);
+                    }
+                }
                 "updates" => set_flag(&mut s.updates, value),
                 "tree" => set_flag(&mut s.tree, value),
                 "descending" => set_flag(&mut s.descending, value),
@@ -192,11 +201,12 @@ impl Settings {
                             && size.contains(w) && size.contains(h)
                     });
                 }
-                "pin" => {
+                "pin" | "pin_file" => {
                     // Not trimmed: spaces can be part of a path.
                     let path = PathBuf::from(unescape(raw));
-                    if path.is_absolute() && !s.pins.contains(&path) && s.pins.len() < MAX_PINS {
-                        s.pins.push(path);
+                    let list = if key.trim() == "pin" { &mut s.pins } else { &mut s.pin_files };
+                    if path.is_absolute() && !list.contains(&path) && list.len() < MAX_PINS {
+                        list.push(path);
                     }
                 }
                 _ => {}
@@ -204,6 +214,22 @@ impl Settings {
         }
         s
     }
+}
+
+/// Writes a new file and swaps it in, so a crash can't leave half a file.
+pub fn replace(path: &Path, text: &str) -> io::Result<()> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut temp = path.as_os_str().to_owned();
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    temp.push(format!(".{}-{n}.tmp", std::process::id()));
+    let result = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn set_flag(target: &mut bool, value: &str) {
@@ -218,7 +244,7 @@ fn numbers<T: std::str::FromStr, const N: usize>(value: &str) -> Option<[T; N]> 
 }
 
 /// Readable text; `%`, control characters and broken surrogates become %XXXX.
-fn escape(s: &OsStr) -> String {
+pub fn escape(s: &OsStr) -> String {
     let mut out = String::new();
     for c in char::decode_utf16(s.encode_wide()) {
         match c {
@@ -230,7 +256,7 @@ fn escape(s: &OsStr) -> String {
     out
 }
 
-fn unescape(s: &str) -> OsString {
+pub fn unescape(s: &str) -> OsString {
     let mut out = Vec::new();
     let mut rest = s;
     while let Some(c) = rest.chars().next() {
@@ -272,6 +298,9 @@ mod tests {
             tree: false,
             theme: Theme::Light,
             updates: false,
+            quick: false,
+            max_tabs: 0,
+            pin_files: vec![r"D:\notes 100%.txt".into()],
             sort: SortKey::Size,
             descending: true,
             pins: vec![
@@ -296,9 +325,13 @@ mod tests {
         let f = d.join("new folder").join("s.txt");
         std::env::set_var("LEDGE_SETTINGS", &f);
         assert_eq!(Settings::load(), Settings::default());
-        sample().save();
+        sample().save_all();
         assert_eq!(Settings::load(), sample());
-        Settings::default().save(); // replaces the existing file
+        // Another window's settings leave the favorites alone.
+        Settings::default().save();
+        let (pins, pin_files) = (sample().pins, sample().pin_files);
+        assert_eq!(Settings::load(), Settings { pins, pin_files, ..Settings::default() });
+        Settings::default().save_all(); // replaces the existing file
         assert_eq!(Settings::load(), Settings::default());
         assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1);
         std::fs::remove_dir_all(&d).unwrap();
@@ -327,7 +360,7 @@ mod tests {
         std::fs::write(&f, [0xFF, 0xFE, 0, 10, b'g', b'r', b'i', b'd', b'=', b't', b'r', b'u', b'e', 10, 0xC3]).unwrap();
         assert!(Settings::load_from(&f).grid);
         assert_eq!(Settings::load_from(&d), Settings::default()); // a folder
-        assert!(Settings::default().save_to(&d).is_err());
+        assert!(replace(&d, "x").is_err());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         std::fs::remove_dir_all(&d).unwrap();
     }

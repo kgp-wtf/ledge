@@ -31,6 +31,7 @@ use crate::folders;
 use crate::gfx::{Bitmap, Gfx, Rect};
 use crate::images::Images;
 use crate::input::{EditKey, TextInput};
+use crate::quick;
 use crate::model::{self, to_wide, Entry, Name, SortKey};
 use crate::settings::{Settings, Theme};
 use crate::shell::{self, FileOp, Kind, Place};
@@ -46,6 +47,8 @@ const TIMER_FRAME: usize = 1;
 const TIMER_CARET: usize = 2;
 const TIMER_TIP: usize = 3;
 const TIMER_TOAST: usize = 4;
+/// The open folder has been open long enough to count as used.
+const TIMER_VISIT: usize = 5;
 /// Plus the tab's id.
 const TIMER_REFRESH: usize = 1000;
 
@@ -55,7 +58,12 @@ pub const SIDEBAR: f32 = 204.0;
 pub const PREVIEW: f32 = 264.0;
 pub const GAP: f32 = 8.0;
 /// Room for a short name and the close button.
-const TAB_MIN: f32 = 120.0;
+const TAB_MIN: f32 = 110.0;
+/// The height of a heading in the sidebar.
+pub const SIDE_TITLE: f32 = 20.0;
+/// How many folders quick access shows.
+const QUICK: usize = 5;
+const TAB_LIMITS: [usize; 5] = [5, 8, 10, 15, 20];
 pub const HEADER: f32 = 34.0;
 pub const ROW: f32 = 34.0;
 /// A folder on the way to the open one, in the sidebar.
@@ -138,6 +146,20 @@ pub enum Cmd {
     Folders,
     AutoUpdate,
     CheckUpdates,
+    SortMenu,
+    ThemeMenu,
+    LimitMenu,
+    /// The most tabs; 0 for no limit.
+    Limit(usize),
+    QuickAccess,
+    /// Adds what is selected, or the open folder, to the favorites or removes it.
+    Favorite,
+    /// Opens a favorite file.
+    OpenFile,
+    /// Shows a favorite file in its folder.
+    Reveal,
+    /// Removes a folder from quick access.
+    Forget,
     Minimize,
     Maximize,
     CloseWindow,
@@ -190,6 +212,8 @@ enum Event {
     /// `left` is what still could not be undone.
     Undone { result: Result<String, String>, left: Option<Undo> },
     Drives(Vec<Entry>),
+    /// The folders used most, best first.
+    Quick(Vec<PathBuf>),
     Updated { result: Result<Outcome, String>, asked: bool },
 }
 
@@ -203,18 +227,29 @@ enum Effect {
     Close,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SideKind {
+    Place,
+    Favorite,
+    /// A favorite that is a file.
+    File,
+    Quick,
+}
+
 pub struct SideItem {
     pub label: String,
     /// Empty for This PC.
     pub path: PathBuf,
     pub glyph: &'static str,
-    pub pinned: bool,
+    pub kind: SideKind,
     /// A drive's total and free bytes.
     pub space: Option<(u64, u64)>,
     /// How far below a place this folder is; 0 for the places themselves.
     pub depth: usize,
     /// Starts a new group.
     pub gap: bool,
+    /// The group's heading, or empty.
+    pub title: &'static str,
 }
 
 pub struct Tab {
@@ -400,6 +435,7 @@ pub struct App {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub side: Vec<SideItem>,
+    quick: Vec<PathBuf>,
     places: Vec<Place>,
     drives: Vec<Entry>,
     kinds: HashMap<(String, bool), Rc<Kind>>,
@@ -770,6 +806,7 @@ impl App {
             side_scroll: Spring::new(0.0),
             tab_pill: (Spring::new(0.0), Spring::new(0.0)),
             tab_scroll: Spring::new(0.0),
+            quick: Vec::new(),
             tab_seen: 0,
             fading_images: false,
             animating: false,
@@ -1041,6 +1078,7 @@ impl App {
                     self.finish_rename(true);
                 } else {
                     self.load_drives(); // the free space may have changed
+                    self.reload_side();
                 }
                 self.redraw();
                 return None;
@@ -1116,7 +1154,7 @@ impl App {
                     }
                 }
                 Some(Hit::Side(i)) => {
-                    if let Some(path) = self.side.get(i).map(|s| s.path.clone()) {
+                    if let Some(path) = self.side.get(i).filter(|s| s.kind != SideKind::File).map(|s| s.path.clone()) {
                         self.add_tab(path);
                     }
                 }
@@ -1271,6 +1309,14 @@ impl App {
                     self.tip = self.hover.clone();
                     self.shows.set("tip", true);
                     self.redraw();
+                }
+            }
+            TIMER_VISIT => {
+                unsafe { KillTimer(self.hwnd, id) };
+                let path = self.tab().path.clone();
+                // Not This PC or a whole drive.
+                if self.settings.quick && path.parent().is_some() {
+                    self.ask_quick(move || quick::visit(&path));
                 }
             }
             TIMER_TOAST => {
@@ -1797,6 +1843,7 @@ impl App {
                 return true;
             }
             (true, false, false, VK_Z) if !matches!(self.focus, Focus::Field(_)) => Cmd::Undo,
+            (true, false, false, VK_D) if !matches!(self.focus, Focus::Field(_)) => Cmd::Favorite,
             (true, false, false, VK_H) => Cmd::Hidden,
             (true, true, false, VK_E) => Cmd::Extensions,
             (true, true, false, VK_N) => Cmd::NewFolder,
@@ -2080,7 +2127,10 @@ impl App {
         match (cmd, target) {
             (Cmd::OpenTab, Some(path)) => self.add_tab(path),
             (Cmd::Open, Some(path)) => self.navigate(path),
-            (Cmd::Pin | Cmd::Unpin, Some(path)) => self.pin(path, cmd == Cmd::Pin),
+            (Cmd::Pin | Cmd::Unpin, Some(path)) => self.favorite(vec![(path, false)], cmd == Cmd::Pin),
+            (Cmd::Reveal, Some(path)) => self.navigate(path),
+            (Cmd::OpenFile, Some(file)) => self.effects.push(Effect::Execute { verb: None, file }),
+            (Cmd::Forget, Some(path)) => self.ask_quick(move || quick::forget(&path)),
             (Cmd::Properties, Some(file)) => {
                 self.effects.push(Effect::Execute { verb: Some("properties"), file })
             }
@@ -2093,13 +2143,27 @@ impl App {
         match self.hit(p) {
             Some(Hit::Side(i)) => {
                 let Some(s) = self.side.get(i) else { return };
-                let (path, pinned, real) = (s.path.clone(), s.pinned, !s.path.as_os_str().is_empty());
-                let mut items = vec![
-                    item("\u{E838}", "Open", "", Cmd::Open),
-                    item("\u{E8A7}", "Open in new tab", "", Cmd::OpenTab),
-                ];
-                if pinned {
-                    items.push(item("\u{E77A}", "Remove from sidebar", "", Cmd::Unpin));
+                let (path, kind, real) = (s.path.clone(), s.kind, !s.path.as_os_str().is_empty());
+                let mut items = if kind == SideKind::File {
+                    vec![
+                        item("\u{E8E5}", "Open", "", Cmd::OpenFile),
+                        item("\u{E838}", "Show in folder", "", Cmd::Reveal),
+                    ]
+                } else {
+                    vec![
+                        item("\u{E838}", "Open", "", Cmd::Open),
+                        item("\u{E8A7}", "Open in new tab", "", Cmd::OpenTab),
+                    ]
+                };
+                match kind {
+                    SideKind::Favorite | SideKind::File => {
+                        items.push(item("\u{E8D9}", "Remove from favorites", "", Cmd::Unpin));
+                    }
+                    SideKind::Quick => {
+                        items.push(item("\u{E734}", "Add to favorites", "", Cmd::Pin));
+                        items.push(item("\u{E711}", "Remove from quick access", "", Cmd::Forget));
+                    }
+                    SideKind::Place => {}
                 }
                 if real {
                     items.push(MenuItem::Line);
@@ -2129,13 +2193,10 @@ impl App {
             items.push(item("\u{E8E5}", "Open", "Enter", Cmd::Open));
             if dir {
                 items.push(item("\u{E8A7}", "Open in new tab", "Ctrl+Enter", Cmd::OpenTab));
-                let path = self.tab().path_at(rows[0]).unwrap_or_default();
-                let pinned = self.settings.pins.contains(&path);
-                let (label, cmd) = if pinned { ("Remove from sidebar", Cmd::Unpin) } else { ("Pin to sidebar", Cmd::Pin) };
-                items.push(item(if pinned { "\u{E77A}" } else { "\u{E718}" }, label, "", cmd));
             } else if one {
                 items.push(item("\u{E7AC}", "Open with\u{2026}", "", Cmd::OpenWith));
             }
+            items.push(self.favorite_item());
             if !pc {
                 items.push(MenuItem::Line);
                 items.push(item("\u{E8C6}", "Cut", "Ctrl+X", Cmd::Cut));
@@ -2161,6 +2222,7 @@ impl App {
             items.push(MenuItem::Line);
             items.push(item("\u{E8B3}", "Select all", "Ctrl+A", Cmd::SelectAll));
             items.push(item("\u{E72C}", "Refresh", "F5", Cmd::Refresh));
+            items.push(self.favorite_item());
             items.push(item("\u{E756}", "Open in terminal", "", Cmd::Terminal));
             items.push(item("\u{E71B}", "Copy path", "Ctrl+Shift+C", Cmd::CopyPath));
             items.push(MenuItem::Line);
@@ -2178,28 +2240,34 @@ impl App {
             checked(item("", "File name extensions", "Ctrl+Shift+E", Cmd::Extensions), s.show_extensions),
             checked(item("", "Hidden files", "Ctrl+H", Cmd::Hidden), s.show_hidden),
             checked(item("", "Preview pane", "Alt+P", Cmd::Preview), s.preview),
-            checked(item("", "Open folders with Ledge", "", Cmd::Folders), folders::current().is_some()),
+            checked(item("", "Quick access", "", Cmd::QuickAccess), s.quick),
             MenuItem::Line,
         ];
-        for (key, label) in [
-            (SortKey::Name, "Sort by name"),
-            (SortKey::Modified, "Sort by date"),
-            (SortKey::Type, "Sort by type"),
-            (SortKey::Size, "Sort by size"),
-        ] {
-            items.push(checked(item("", label, "", Cmd::Sort(key)), s.sort == key));
-        }
+        let sort = SORTS.iter().find(|(k, _)| *k == s.sort).map_or("", |(_, l)| l);
+        let theme = THEMES.iter().find(|(t, _)| *t == s.theme).map_or("", |(_, l)| l);
+        let limit = if s.max_tabs == 0 { "No limit".into() } else { s.max_tabs.to_string() };
+        items.push(item("\u{E8CB}", &format!("Sort by: {sort}\u{2026}"), "", Cmd::SortMenu));
+        items.push(item("\u{E790}", &format!("Theme: {theme}\u{2026}"), "", Cmd::ThemeMenu));
+        items.push(item("\u{E8A9}", &format!("Tab limit: {limit}\u{2026}"), "", Cmd::LimitMenu));
         items.push(MenuItem::Line);
-        for (theme, label) in [
-            (Theme::Auto, "Match Windows theme"),
-            (Theme::Light, "Light"),
-            (Theme::Dark, "Dark"),
-        ] {
-            items.push(checked(item("", label, "", Cmd::Theme(theme)), s.theme == theme));
-        }
-        items.push(MenuItem::Line);
+        items.push(checked(item("", "Open folders with Ledge", "", Cmd::Folders), folders::current().is_some()));
         items.push(checked(item("", "Update automatically", "", Cmd::AutoUpdate), s.updates));
         items.push(item("", "Check for updates", "", Cmd::CheckUpdates));
+        self.open_menu(items, self.below(Cmd::MoreMenu), None);
+    }
+
+    /// One of the choices behind an item of that menu.
+    fn choice_menu(&mut self, cmd: Cmd) {
+        let s = &self.settings;
+        let items = match cmd {
+            Cmd::SortMenu => SORTS.iter().map(|&(k, l)| checked(item("", l, "", Cmd::Sort(k)), s.sort == k)).collect(),
+            Cmd::ThemeMenu => THEMES.iter().map(|&(t, l)| checked(item("", l, "", Cmd::Theme(t)), s.theme == t)).collect(),
+            _ => {
+                let label = |n: usize| if n == 0 { "No limit".into() } else { format!("Up to {n} tabs") };
+                let all = TAB_LIMITS.into_iter().chain([0]);
+                all.map(|n| checked(item("", &label(n), "", Cmd::Limit(n)), s.max_tabs == n)).collect()
+            }
+        };
         self.open_menu(items, self.below(Cmd::MoreMenu), None);
     }
 
@@ -2290,6 +2358,7 @@ impl App {
                 self.finish_rename(true);
                 self.settings.show_extensions ^= true;
                 self.settings.save();
+                self.folder_shown(); // favorite files have names too
                 let on = self.settings.show_extensions;
                 self.say(if on { "Showing file name extensions" } else { "Hiding file name extensions" }, false);
             }
@@ -2423,11 +2492,6 @@ impl App {
                 }
             }
             Cmd::Terminal if !pc => self.effects.push(Effect::Terminal(here)),
-            Cmd::Pin | Cmd::Unpin => {
-                for path in self.selected_paths() {
-                    self.pin(path, cmd == Cmd::Pin);
-                }
-            }
             Cmd::WindowsMenu => {
                 let mut paths = self.selected_paths();
                 if paths.is_empty() {
@@ -2451,6 +2515,29 @@ impl App {
                 } else {
                     self.say("Windows didn't allow that change.", true);
                 }
+            }
+            Cmd::SortMenu | Cmd::ThemeMenu | Cmd::LimitMenu => self.choice_menu(cmd),
+            Cmd::Limit(n) => {
+                self.settings.max_tabs = n;
+                self.settings.save();
+            }
+            Cmd::QuickAccess => {
+                self.settings.quick = !self.settings.quick;
+                self.settings.save();
+                if self.settings.quick {
+                    self.ask_quick(quick::list);
+                } else {
+                    // Off means forgotten, too.
+                    self.ask_quick(|| {
+                        quick::clear();
+                        Vec::new()
+                    });
+                }
+            }
+            Cmd::Favorite => {
+                let list = self.favorite_targets();
+                let on = !self.all_favorites(&list);
+                self.favorite(list, on);
             }
             Cmd::AutoUpdate => {
                 self.settings.updates = !self.settings.updates;
@@ -2570,7 +2657,9 @@ impl App {
                 Some(path) if !info.files.contains(&path) => (path, Some(Hit::Row(r))),
                 _ => (self.tab().path.clone(), None),
             },
-            Some(Hit::Side(i)) => (self.side.get(i)?.path.clone(), Some(Hit::Side(i))),
+            Some(Hit::Side(i)) if self.side.get(i)?.kind != SideKind::File => {
+                (self.side[i].path.clone(), Some(Hit::Side(i)))
+            }
             Some(Hit::Crumb(path)) => (path.clone(), Some(Hit::Crumb(path))),
             Some(Hit::Tab(id) | Hit::TabClose(id)) => {
                 let path = self.tabs.iter().find(|t| t.id == id)?.path.clone();
@@ -2652,6 +2741,10 @@ impl App {
     // ---- tabs --------------------------------------------------------------
 
     fn add_tab(&mut self, path: PathBuf) {
+        let limit = self.settings.max_tabs;
+        if limit > 0 && self.tabs.len() >= limit {
+            return self.say(&format!("Up to {limit} tabs can be open. Change this in the ... menu."), false);
+        }
         let id = self.next_id;
         self.next_id += 1;
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
@@ -2776,8 +2869,11 @@ impl App {
     }
 
     fn open_side(&mut self, i: usize) {
-        if let Some(path) = self.side.get(i).map(|s| s.path.clone()) {
+        if let Some((path, kind)) = self.side.get(i).map(|s| (s.path.clone(), s.kind)) {
             self.set_focus(Focus::List);
+            if kind == SideKind::File {
+                return self.effects.push(Effect::Execute { verb: None, file: path });
+            }
             self.navigate(path);
         }
     }
@@ -2889,6 +2985,10 @@ impl App {
                 self.drives = drives;
                 self.folder_shown();
             }
+            Event::Quick(list) => {
+                self.quick = if self.settings.quick { list } else { Vec::new() };
+                self.folder_shown();
+            }
             Event::Updated { result, asked } => match result {
                 Ok(Outcome::Installed(v)) => {
                     self.say(&format!("Ledge {v} is ready. New windows will use it."), false);
@@ -2996,6 +3096,9 @@ impl App {
             self.images.forget();
         }
         self.rebuild(at);
+        if at == self.active && !same {
+            unsafe { SetTimer(self.hwnd, TIMER_VISIT, 3000, None) };
+        }
 
         // The wanted file, or the folder here that contains it.
         let tab = &mut self.tabs[at];
@@ -3055,7 +3158,8 @@ impl App {
     /// Updates what depends on the open folder: title, sidebar mark.
     /// Marks the open folder in the sidebar, or the place it is in.
     fn place_pill(&mut self) {
-        let mut on = self.side.iter().position(|s| s.path == self.tab().path);
+        let here = |s: &SideItem| s.path == self.tab().path && s.kind != SideKind::Quick;
+        let mut on = self.side.iter().position(here);
         if on.is_some_and(|i| self.side[i].depth > 0) && !self.settings.tree {
             on = self.side.iter().position(|s| s.path == self.tree_at);
         }
@@ -3170,19 +3274,74 @@ impl App {
         std::thread::spawn(move || post(hwnd, Event::Drives(shell::drives())));
     }
 
-    fn pin(&mut self, path: PathBuf, on: bool) {
-        self.settings.pins.retain(|p| *p != path);
-        if on {
-            self.settings.pins.push(path);
+    /// What Ctrl+D is about, and whether each is a file.
+    fn favorite_targets(&self) -> Vec<(PathBuf, bool)> {
+        let tab = self.tab();
+        let rows = self.selected_rows().into_iter();
+        let list: Vec<_> = rows.filter_map(|r| Some((tab.path_at(r)?, !tab.entry(r)?.is_dir()))).collect();
+        if list.is_empty() && !tab.is_pc() { vec![(tab.path.clone(), false)] } else { list }
+    }
+
+    fn all_favorites(&self, list: &[(PathBuf, bool)]) -> bool {
+        let s = &self.settings;
+        list.iter().all(|(p, _)| s.pins.contains(p) || s.pin_files.contains(p))
+    }
+
+    fn favorite_item(&self) -> MenuItem {
+        if self.all_favorites(&self.favorite_targets()) {
+            item("\u{E8D9}", "Remove from favorites", "Ctrl+D", Cmd::Favorite)
+        } else {
+            item("\u{E734}", "Add to favorites", "Ctrl+D", Cmd::Favorite)
         }
-        self.settings.save();
+    }
+
+    fn favorite(&mut self, list: Vec<(PathBuf, bool)>, on: bool) {
+        if list.is_empty() {
+            return;
+        }
+        // Another window may have changed them since.
+        let disk = Settings::load();
+        let s = &mut self.settings;
+        (s.pins, s.pin_files) = (disk.pins, disk.pin_files);
+        for (path, file) in list {
+            let to = if file { &mut s.pin_files } else { &mut s.pins };
+            if on && !to.contains(&path) {
+                to.push(path);
+            } else if !on {
+                s.pins.retain(|p| *p != path);
+                s.pin_files.retain(|p| *p != path);
+            }
+        }
+        s.save_all();
         self.folder_shown();
+        self.say(if on { "Added to favorites" } else { "Removed from favorites" }, false);
+    }
+
+    /// Picks up what other windows changed.
+    fn reload_side(&mut self) {
+        let disk = Settings::load();
+        let s = &mut self.settings;
+        if (&s.pins, &s.pin_files) != (&disk.pins, &disk.pin_files) {
+            (s.pins, s.pin_files) = (disk.pins, disk.pin_files);
+            if !self.tabs.is_empty() {
+                self.folder_shown();
+            }
+        }
+        if self.settings.quick {
+            self.ask_quick(quick::list);
+        }
+    }
+
+    fn ask_quick(&self, f: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || post(hwnd, Event::Quick(f())));
     }
 
     fn build_side(&mut self) {
         let mut side = Vec::new();
-        let mut add = |label: String, path: PathBuf, glyph, pinned, space, gap| {
-            side.push(SideItem { label, path, glyph, pinned, space, gap, depth: 0 });
+        let mut add = |label: String, path: PathBuf, glyph, kind, space, title: Option<&'static str>| {
+            let (gap, title) = (title.is_some(), title.unwrap_or_default());
+            side.push(SideItem { label, path, glyph, kind, space, gap, title, depth: 0 });
         };
         for p in &self.places {
             let glyph = match p.mood {
@@ -3194,23 +3353,37 @@ impl App {
                 Mood::Music => "\u{E8D6}",
                 Mood::Videos => "\u{E714}",
             };
-            add(p.label.clone(), p.path.clone(), glyph, false, None, false);
+            add(p.label.clone(), p.path.clone(), glyph, SideKind::Place, None, None);
         }
-        for (i, p) in self.settings.pins.iter().enumerate() {
-            let label = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
-            add(label, p.clone(), "\u{E718}", true, None, i == 0);
+        let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
+        let s = &self.settings;
+        let mut title = Some("Favorites");
+        for p in &s.pins {
+            add(name(p), p.clone(), "\u{E734}", SideKind::Favorite, None, title.take());
         }
-        add("This PC".into(), PathBuf::new(), "\u{E977}", false, None, true);
+        for p in &s.pin_files {
+            let (full, ext) = (name(p), p.extension().unwrap_or_default().to_string_lossy().to_lowercase());
+            let kind = shell::kind(&ext, false);
+            let label = model::display_name(&full, false, kind.known, s.show_extensions);
+            add(label.into(), p.clone(), "\u{E7C3}", SideKind::File, None, title.take());
+        }
+        add("This PC".into(), PathBuf::new(), "\u{E977}", SideKind::Place, None, Some(""));
         for d in &self.drives {
             let info = d.drive.as_ref();
             let space = info.filter(|i| i.total > 0).map(|i| (i.total, i.free));
             let label = info.map_or_else(|| d.file_name(), |i| i.label.clone());
-            add(label, PathBuf::from(d.name()), "\u{EDA2}", false, space, false);
+            add(label, PathBuf::from(d.name()), "\u{EDA2}", SideKind::Place, space, None);
+        }
+        let mut title = Some("Quick access");
+        let known = |p: &PathBuf| s.pins.contains(p) || self.places.iter().any(|place| place.path == *p);
+        for p in self.quick.iter().filter(|p| !known(p)).take(QUICK) {
+            add(name(p), p.clone(), "\u{E81C}", SideKind::Quick, None, title.take());
         }
         if !self.tabs.is_empty() {
             let open = &self.tab().path;
             // The closest place above the open folder, then the folders between.
-            let near = side.iter().enumerate().filter_map(|(i, s)| Some((i, model::below(open, &s.path)?)));
+            let real = |s: &SideItem| matches!(s.kind, SideKind::Place | SideKind::Favorite);
+            let near = side.iter().enumerate().filter(|(_, s)| real(s)).filter_map(|(i, s)| Some((i, model::below(open, &s.path)?)));
             let near = near.min_by_key(|(_, rest)| rest.len());
             let (at, chain) = match near {
                 Some((i, rest)) => (side[i].path.clone(), Some((i, rest))),
@@ -3231,7 +3404,7 @@ impl App {
                 for (n, path) in rest.into_iter().enumerate() {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     let label = if skip && n == 1 { "\u{2026}".into() } else { name.into_owned() };
-                    let item = SideItem { label, path, glyph: "\u{E8B7}", pinned: false, space: None, gap: false, depth: n + 1 };
+                    let item = SideItem { label, path, glyph: "\u{E8B7}", kind: SideKind::Place, space: None, gap: false, title: "", depth: n + 1 };
                     side.insert(i + 1 + n, item);
                 }
             }
@@ -3260,7 +3433,7 @@ impl App {
                 continue;
             }
             if s.gap {
-                y += 15.0;
+                y += if s.title.is_empty() { 15.0 } else { 15.0 + SIDE_TITLE };
             }
             let h = if s.space.is_some() { 52.0 } else { 34.0 };
             rects.push(Rect::new(GAP, y, SIDEBAR - GAP, h));
@@ -3287,6 +3460,11 @@ impl Band {
         Rect::new(x, y, (self.from.0 - self.to.0).abs(), (self.from.1 - self.to.1).abs())
     }
 }
+
+const SORTS: [(SortKey, &str); 4] =
+    [(SortKey::Name, "Name"), (SortKey::Modified, "Date"), (SortKey::Type, "Type"), (SortKey::Size, "Size")];
+const THEMES: [(Theme, &str); 3] =
+    [(Theme::Auto, "Match Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")];
 
 const MK_CONTROL_BIT: usize = 8;
 

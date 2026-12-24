@@ -354,14 +354,17 @@ impl App {
                 continue;
             }
             if s.gap {
-                g.fill(Rect::new(r.x + 12.0, r.y - 9.0, r.w - 24.0, 1.0), 0.0, p.line);
+                let up = if s.title.is_empty() { 9.0 } else { 9.0 + SIDE_TITLE };
+                g.fill(Rect::new(r.x + 12.0, r.y - up, r.w - 24.0, 1.0), 0.0, p.line);
+                let title = Rect::new(r.x + 14.0, r.y - SIDE_TITLE - 2.0, r.w - 28.0, SIDE_TITLE);
+                g.text(s.title, title, Font::Small, p.dim, Align::Left);
             }
             let hit = Hit::Side(i);
             self.glow(g, p, r, 10.0, &hit);
             if self.side_focused() == Some(i) || self.drop_hit.as_ref() == Some(&hit) {
                 g.stroke(r.inset(0.5), 10.0, p.accent, 1.5);
             }
-            let active = s.path == open;
+            let active = s.path == open && s.kind != SideKind::Quick;
             let tint = p.dim.mix(p.accent, if active { 1.0 } else { self.hovers.get(&hit) });
             let lean = self.hovers.get(&hit) * 1.5;
             g.text(s.glyph, Rect::new(r.x + 8.0 + lean, r.y, 30.0, r.h.min(40.0)), Font::Icon, tint, Align::Center);
