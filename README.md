@@ -13,7 +13,7 @@ Get either file from the [latest release](https://github.com/kgp-wtf/ledge/relea
 - **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
   and an uninstaller. It doesn't need administrator rights.
 - **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
-  a folder to open: `Ledge-1.4.0-Portable.exe "D:\some\folder"`.
+  a folder to open: `Ledge-1.5.0-Portable.exe "D:\some\folder"`.
 
 The files aren't signed, so Windows may say it protected your PC. If you trust
 this project, choose More info, then Run anyway. You can also build it yourself.
@@ -48,6 +48,9 @@ this project, choose More info, then Run anyway. You can also build it yourself.
 - **Quick access** shows the five folders you use most, counting those open for a few
   seconds. The list stays on your PC in `%LOCALAPPDATA%\Ledge\quick-access.txt`.
   Turning it off in the `...` menu deletes it.
+- **ZIP files:** right-click files or folders and choose **Compress to ZIP file**, or a ZIP
+  file and choose **Extract all**. The result appears in the same place under a free name.
+  ZIP files with a password can't be opened yet, and links are left out.
 - "Show Windows menu" opens the full classic menu with entries from other programs.
 - Undo remembers the last 50 actions until you close the window. It never replaces
   a file, and copies it takes back go to the Recycle Bin. Permanent deletes,
@@ -72,7 +75,7 @@ this project, choose More info, then Run anyway. You can also build it yourself.
 | Ctrl+T, W, Tab | New tab, close tab, next tab |
 | Ctrl+L / Ctrl+F | Address bar / search |
 | Ctrl+C, X, V | Copy, cut, paste (works with Windows Explorer) |
-| Ctrl+Z | Undo the last delete, move, copy, rename or new item |
+| Ctrl+Z | Undo the last delete, move, copy, rename, new item or ZIP action |
 | F2 / Del / Shift+Del | Rename / Recycle Bin / delete permanently |
 | Ctrl+Shift+N / Ctrl+Shift+C | New folder / copy path |
 | Ctrl+Shift+E / Ctrl+H | File name extensions / hidden files |

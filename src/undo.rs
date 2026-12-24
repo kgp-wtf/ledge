@@ -190,7 +190,7 @@ fn parse_info(b: &[u8]) -> Option<(u64, PathBuf)> {
 }
 
 /// Moves within a drive; fails rather than replacing anything.
-fn put_back(now: &Path, before: &Path) -> io::Result<()> {
+pub fn put_back(now: &Path, before: &Path) -> io::Result<()> {
     let (a, b) = (to_wide(now), to_wide(before));
     if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 {
         return Err(io::Error::last_os_error());

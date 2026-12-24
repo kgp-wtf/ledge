@@ -37,6 +37,7 @@ impl App {
         self.paint_card(&g, &p);
         self.paint_preview(&g, &p);
         self.paint_dock(&g, &p);
+        self.paint_job(&g, &p);
         self.paint_toast(&g, &p);
         self.paint_menu(&g, &p);
         self.paint_tip(&g, &p);
@@ -941,11 +942,34 @@ impl App {
         }
     }
 
+    /// How far a ZIP file is, with a button to stop.
+    fn paint_job(&mut self, g: &Gfx, p: &Palette) {
+        let Some((text, part)) = self.job.as_ref().and_then(|j| Some((j.text.clone(), j.part?))) else { return };
+        let w = 380.0f32.min(self.size.0 - 40.0);
+        let r = Rect::new((self.size.0 - w) / 2.0, TITLE + TOOLBAR + 10.0, w, 52.0);
+        g.shadow(r, 14.0, 14.0, BLACK.alpha(if p.dark { 0.35 } else { 0.16 }));
+        g.fill(r, 14.0, p.menu);
+        g.stroke(r, 14.0, p.edge, 1.0);
+        self.add_hit(r, Hit::Shield);
+        g.text(&text, Rect::new(r.x + 16.0, r.y + 6.0, r.w - 116.0, 26.0), Font::Body, p.text, Align::Left);
+        let done = format!("{}%", part / 10);
+        g.text(&done, Rect::new(r.right() - 96.0, r.y + 6.0, 44.0, 26.0), Font::Small, p.dim, Align::Right);
+        let bar = Rect::new(r.x + 16.0, r.bottom() - 14.0, r.w - 68.0, 4.0);
+        g.fill(bar, 2.0, p.line);
+        g.fill(Rect::new(bar.x, bar.y, (bar.w * part as f32 / 1000.0).max(4.0), 4.0), 2.0, p.accent);
+        let b = Rect::new(r.right() - 42.0, r.y + 10.0, 32.0, 32.0);
+        let hit = Hit::Dock(Cmd::StopZip);
+        self.glow(g, p, b, 16.0, &hit);
+        g.text("\u{E711}", b, Font::IconSmall, p.text, Align::Center);
+        self.add_hit(b, hit);
+    }
+
     fn paint_toast(&mut self, g: &Gfx, p: &Palette) {
         let shown = self.shows.get(&"toast");
         let Some((text, problem)) = self.toast.clone().filter(|_| shown > 0.0) else { return };
         let w = (g.measure(&text, Font::Body) + 58.0).min(self.size.0 - 40.0);
-        let r = Rect::new((self.size.0 - w) / 2.0, TITLE + TOOLBAR + 10.0, w, 40.0);
+        let below = if self.job.as_ref().is_some_and(|j| j.part.is_some()) { 60.0 } else { 0.0 };
+        let r = Rect::new((self.size.0 - w) / 2.0, TITLE + TOOLBAR + 10.0 + below, w, 40.0);
         if shown < 1.0 {
             g.push_fade(shown, 0.0, -12.0 * (1.0 - shown), 1.0, r.center());
         }

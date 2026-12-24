@@ -462,6 +462,12 @@ pub fn resolve_input(input: &str, current: &Path) -> Option<PathBuf> {
     std::path::absolute(current.join(text)).ok()
 }
 
+/// An error in words, without the "(os error 5)" part.
+pub fn plain(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    text.split(" (os error").next().unwrap_or(&text).trim_end_matches('.').to_string()
+}
+
 /// "New folder", "New folder (2)", ...
 pub fn unused_name(folder: &Path, base: &str) -> String {
     let taken = |n: &str| std::fs::symlink_metadata(folder.join(n)).is_ok();

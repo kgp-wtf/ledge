@@ -1,6 +1,6 @@
 [package]
 name = "ledge"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "A lightweight, modern file explorer for Windows"
 license = "MIT"
@@ -34,6 +34,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# ZIP files, with a small compressor written in Rust.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+zip = { version = "2.6", default-features = false, features = ["deflate-flate2", "deflate64", "flate2"] }
 # COM interfaces: drawing, drag and drop, thumbnails, the Windows menu.
 windows = { version = "0.58", features = [
     "Foundation_Numerics",

@@ -37,6 +37,7 @@ use crate::model::{self, to_wide, Entry, Name, SortKey};
 use crate::settings::{Settings, Theme};
 use crate::shell::{self, FileOp, Kind, Place};
 use crate::theme::Mood;
+use crate::archive::{self, Failure};
 use crate::undo::{self, Undo};
 use crate::update::{self, Outcome};
 
@@ -153,6 +154,10 @@ pub enum Cmd {
     CheckUpdates,
     SortMenu,
     GroupMenu,
+    Compress,
+    Extract,
+    /// Stops making or opening a ZIP file.
+    StopZip,
     GroupBy(GroupBy),
     /// Opens or collapses all groups.
     OpenGroups(bool),
@@ -220,6 +225,9 @@ enum Event {
     OpDone { result: Result<bool, String>, clipboard: Option<u32>, gone: HashSet<PathBuf>, undo: Option<Undo> },
     /// `left` is what still could not be undone.
     Undone { result: Result<String, String>, left: Option<Undo> },
+    /// How far a ZIP file is, in thousandths.
+    Progress(u32),
+    Zipped { extract: bool, result: Result<archive::Done, Failure> },
     Drives(Vec<Entry>),
     /// The folders used most, best first.
     Quick(Vec<PathBuf>),
@@ -243,6 +251,14 @@ pub enum SideKind {
     /// A favorite that is a file.
     File,
     Quick,
+}
+
+/// A ZIP file being made or opened.
+pub struct Job {
+    pub text: String,
+    /// In thousandths; nothing until it has taken a moment.
+    pub part: Option<u32>,
+    stop: Arc<AtomicBool>,
 }
 
 pub struct SideItem {
@@ -546,6 +562,7 @@ pub struct App {
     pub menu: Option<Menu>,
     pub tip: Option<Hit>,
     pub toast: Option<(String, bool)>,
+    pub job: Option<Job>,
     pub drop_hit: Option<Hit>,
     pub cut: HashSet<PathBuf>,
     /// Number of files and their total size in the selection.
@@ -877,6 +894,7 @@ impl App {
             menu: None,
             tip: None,
             toast: None,
+            job: None,
             drop_hit: None,
             cut: HashSet::new(),
             selection_info: (0, 0),
@@ -1308,7 +1326,7 @@ impl App {
             }
             WM_CLOSE => {
                 if self.ops_running > 0 {
-                    self.say("Files are still being copied, moved or deleted. Let that finish or cancel it first.", true);
+                    self.say("Files are still being copied, moved, deleted or zipped. Let that finish or cancel it first.", true);
                 } else {
                     self.save_window();
                     self.effects.push(Effect::Close);
@@ -2292,6 +2310,10 @@ impl App {
             } else if one {
                 items.push(item("\u{E7AC}", "Open with\u{2026}", "", Cmd::OpenWith));
             }
+            let zip = one && self.tab().entry(rows[0]).is_some_and(|e| e.extension() == "zip");
+            if zip {
+                items.push(enabled(item("\u{E8B7}", "Extract all", "", Cmd::Extract), self.job.is_none()));
+            }
             items.push(self.favorite_item());
             if !pc {
                 items.push(MenuItem::Line);
@@ -2302,6 +2324,7 @@ impl App {
                     items.push(item("\u{E8AC}", "Rename", "F2", Cmd::Rename));
                 }
                 items.push(item("\u{E74D}", "Delete", "Del", Cmd::Delete));
+                items.push(enabled(item("\u{F012}", "Compress to ZIP file", "", Cmd::Compress), self.job.is_none()));
             }
             items.push(MenuItem::Line);
             items.push(item("\u{E946}", "Properties", "Alt+Enter", Cmd::Properties));
@@ -2601,7 +2624,7 @@ impl App {
                         self.rename_next = Some(target.clone());
                         self.load(self.active, here, Nav::Refresh, Some(target));
                     }
-                    Err(e) => self.say(&format!("Couldn't create that here: {}", plain(&e)), true),
+                    Err(e) => self.say(&format!("Couldn't create that here: {}", model::plain(&e)), true),
                 }
             }
             Cmd::Terminal if !pc => self.effects.push(Effect::Terminal(here)),
@@ -2612,6 +2635,12 @@ impl App {
                 }
                 let at = self.to_screen(self.mouse);
                 self.effects.push(Effect::WindowsMenu(paths, at));
+            }
+            Cmd::Compress | Cmd::Extract if !pc => self.start_zip(cmd == Cmd::Extract),
+            Cmd::StopZip => {
+                if let Some(job) = &self.job {
+                    job.stop.store(true, Ordering::Relaxed);
+                }
             }
             Cmd::Undo => self.undo_last(),
             Cmd::Folders => {
@@ -2773,6 +2802,59 @@ impl App {
         });
     }
 
+    fn start_zip(&mut self, extract: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() || self.job.is_some() {
+            return;
+        }
+        let what = if paths.len() == 1 {
+            format!("\u{201C}{}\u{201D}", paths[0].file_name().unwrap_or_default().to_string_lossy())
+        } else {
+            count(paths.len())
+        };
+        let verb = if extract { "Extracting" } else { "Compressing" };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job { text: format!("{verb} {what}"), part: None, stop: stop.clone() });
+        self.ops_running += 1;
+        let (hwnd, folder) = (self.hwnd as isize, self.tab().path.clone());
+        std::thread::spawn(move || {
+            let tell = |part| post(hwnd, Event::Progress(part));
+            let result = if extract {
+                archive::extract(&paths[0], &stop, &tell)
+            } else {
+                archive::compress(&paths, &folder, &stop, &tell)
+            };
+            post(hwnd, Event::Zipped { extract, result });
+        });
+    }
+
+    fn zipped(&mut self, extract: bool, result: Result<archive::Done, Failure>) {
+        self.ops_running = self.ops_running.saturating_sub(1);
+        self.job = None;
+        self.redraw();
+        let done = match result {
+            Ok(done) => done,
+            Err(Failure::Stopped) => return self.say("Stopped", false),
+            Err(Failure::Problem(text)) => return self.say(&text, true),
+        };
+        self.remember(Undo::created(if extract { "extraction" } else { "compression" }, done.path.clone()));
+        let name = done.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut text = format!("{} \u{201C}{name}\u{201D}", if extract { "Extracted to" } else { "Made" });
+        if done.skipped > 0 {
+            text += &format!(", without {}", if done.skipped == 1 { "1 link".into() } else { format!("{} links", done.skipped) });
+        }
+        self.say(&text, false);
+        // Show it, unless the folder was left or something is being typed.
+        let here = done.path.parent().unwrap_or(&done.path).to_path_buf();
+        if self.tab().path == here && !self.tab().results && self.rename.is_none() {
+            self.load(self.active, here, Nav::Refresh, Some(done.path));
+        }
+        for id in self.tabs.iter().map(|t| t.id).collect::<Vec<_>>() {
+            self.refresh_soon(id, 10);
+        }
+        self.load_drives();
+    }
+
     /// Where a drop would go and what it would do; also sets the highlight.
     fn drop_target(&mut self, info: &DropInfo) -> Option<(PathBuf, DropAction)> {
         let p = self.from_screen(info.x, info.y);
@@ -2871,7 +2953,7 @@ impl App {
                     self.load(self.active, here, Nav::Refresh, Some(to));
                 }
             }
-            Err(e) => self.say(&format!("Couldn't rename to \u{201C}{name}\u{201D}: {}", plain(&e)), true),
+            Err(e) => self.say(&format!("Couldn't rename to \u{201C}{name}\u{201D}: {}", model::plain(&e)), true),
         }
     }
 
@@ -3122,6 +3204,13 @@ impl App {
                 }
                 self.load_drives();
             }
+            Event::Progress(part) => {
+                if let Some(job) = &mut self.job {
+                    job.part = Some(part);
+                    self.redraw();
+                }
+            }
+            Event::Zipped { extract, result } => self.zipped(extract, result),
             Event::Drives(drives) => {
                 self.drives = drives;
                 self.folder_shown();
@@ -3165,7 +3254,7 @@ impl App {
                     Nav::Forward => drop(self.tabs[at].forward.pop()),
                     _ => {}
                 }
-                let text = plain(&error);
+                let text = model::plain(&error);
                 if nav == Nav::Refresh || first {
                     let tab = &mut self.tabs[at];
                     tab.error = Some(text);
@@ -3729,12 +3818,6 @@ fn checked(mut i: MenuItem, yes: bool) -> MenuItem {
 
 pub fn count(n: usize) -> String {
     if n == 1 { "1 item".into() } else { format!("{n} items") }
-}
-
-/// An error in words, without the "(os error 5)" part.
-fn plain(e: &std::io::Error) -> String {
-    let text = e.to_string();
-    text.split(" (os error").next().unwrap_or(&text).trim_end_matches('.').to_string()
 }
 
 #[cfg(test)]
