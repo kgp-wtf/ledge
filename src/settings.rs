@@ -27,6 +27,8 @@ pub struct Settings {
     /// Whether the sidebar shows the way to the open folder.
     pub tree: bool,
     pub theme: Theme,
+    /// Whether to look for a new version about once a day.
+    pub updates: bool,
     pub sort: SortKey,
     pub descending: bool,
     pub pins: Vec<PathBuf>,
@@ -47,6 +49,7 @@ impl Default for Settings {
             preview: false,
             tree: true,
             theme: Theme::Auto,
+            updates: true,
             sort: SortKey::Name,
             descending: false,
             pins: Vec::new(),
@@ -66,7 +69,7 @@ const SORTS: [(&str, SortKey); 4] = [
     ("size", SortKey::Size),
 ];
 
-fn file() -> Option<PathBuf> {
+pub fn file() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("LEDGE_SETTINGS")
         .or_else(|| Some(var("LOCALAPPDATA")?.join("Ledge").join("settings.txt")))
@@ -121,7 +124,7 @@ impl Settings {
         }
         let [a, b, c] = self.columns;
         let mut out = format!(
-            "show_extensions={}\nshow_hidden={}\ngrid={}\nzoom={}\npreview={}\ntree={}\ntheme={}\n\
+            "show_extensions={}\nshow_hidden={}\ngrid={}\nzoom={}\npreview={}\ntree={}\ntheme={}\nupdates={}\n\
              sort={}\ndescending={}\ncolumns={a},{b},{c}\nmaximized={}\n",
             self.show_extensions,
             self.show_hidden,
@@ -130,6 +133,7 @@ impl Settings {
             self.preview,
             self.tree,
             name(&THEMES, self.theme),
+            self.updates,
             name(&SORTS, self.sort),
             self.descending,
             self.maximized,
@@ -153,6 +157,7 @@ impl Settings {
                 "show_hidden" => set_flag(&mut s.show_hidden, value),
                 "grid" => set_flag(&mut s.grid, value),
                 "preview" => set_flag(&mut s.preview, value),
+                "updates" => set_flag(&mut s.updates, value),
                 "tree" => set_flag(&mut s.tree, value),
                 "descending" => set_flag(&mut s.descending, value),
                 "maximized" => set_flag(&mut s.maximized, value),
@@ -266,6 +271,7 @@ mod tests {
             preview: true,
             tree: false,
             theme: Theme::Light,
+            updates: false,
             sort: SortKey::Size,
             descending: true,
             pins: vec![

@@ -80,7 +80,11 @@ impl App {
     // ---- tabs --------------------------------------------------------------
 
     fn paint_tabs(&mut self, g: &Gfx, p: &Palette) {
-        let pill = Rect::new(self.tab_pill.0.value(), 8.0, self.tab_pill.1.value(), TITLE - 12.0).inset_xy(2.0, 0.0);
+        // Tabs that don't fit scroll below the edges.
+        let (left, room) = (self.tab_scroll.value(), self.tab_room());
+        let strip = Rect::new(GAP, 0.0, room, TITLE);
+        g.push_clip(strip, 0.0);
+        let pill = Rect::new(self.tab_pill.0.value() - left, 8.0, self.tab_pill.1.value(), TITLE - 12.0).inset_xy(2.0, 0.0);
         g.fill(pill, 10.0, p.card);
         g.stroke(pill, 10.0, p.edge, 1.0);
         g.fill(Rect::new(pill.x + 14.0, pill.bottom() - 2.5, pill.w - 28.0, 2.5), 1.2, p.accent.alpha(0.9));
@@ -89,9 +93,9 @@ impl App {
         for i in 0..self.tabs.len() {
             let t = &self.tabs[i];
             let (id, active) = (t.id, i == self.active);
-            let r = Rect::new(t.x.value(), 8.0, t.w.value(), TITLE - 12.0).inset_xy(2.0, 0.0);
+            let r = Rect::new(t.x.value() - left, 8.0, t.w.value(), TITLE - 12.0).inset_xy(2.0, 0.0);
             end = f32::max(end, r.right());
-            if r.w < 24.0 {
+            if r.w < 24.0 || r.right() < strip.x || r.x > strip.right() {
                 continue;
             }
             let title = t.title();
@@ -107,17 +111,22 @@ impl App {
             let color = if active { p.text } else { p.dim };
             let font = if active { Font::Strong } else { Font::Body };
             g.text(&title, Rect::new(r.x + 34.0, r.y, r.w - 62.0, r.h), font, color, Align::Left);
-            self.add_hit(r, hit);
+            let visible = |r: Rect| {
+                let x = r.x.max(strip.x);
+                Rect::new(x, r.y, (r.right().min(strip.right()) - x).max(0.0), r.h)
+            };
+            self.add_hit(visible(r), hit);
             if r.w > 70.0 && (active || over > 0.0) {
                 let c = Rect::new(r.right() - 27.0, r.y + 5.0, 22.0, 22.0);
                 let close = Hit::TabClose(id);
                 self.glow(g, p, c, 7.0, &close);
                 let show = if active { 1.0 } else { over };
                 g.text("\u{E8BB}", c, Font::IconSmall, faded(p.dim, show), Align::Center);
-                self.add_hit(c, close);
+                self.add_hit(visible(c), close);
             }
         }
-        let add = Rect::new(end + 6.0, 9.0, 32.0, 30.0);
+        g.pop_clip();
+        let add = Rect::new(end.min(strip.right()) + 6.0, 9.0, 32.0, 30.0);
         self.icon_button(g, p, add, "\u{E710}", Hit::Button(Cmd::NewTab), true, false);
 
         let max = if self.settings.maximized { "\u{E923}" } else { "\u{E922}" };

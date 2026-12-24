@@ -1,6 +1,7 @@
 # Builds the portable program and the installer into dist\.
 # Needs Rust and Inno Setup 6 or later.
 $ErrorActionPreference = 'Stop'
+if ($env:LEDGE_UPDATE_BASE) { throw 'LEDGE_UPDATE_BASE is only for test builds.' }
 Set-Location $PSScriptRoot
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 
@@ -27,4 +28,7 @@ if (-not $iscc) { throw 'Inno Setup was not found.' }
 & $iscc /Q "/DVersion=$version" installer.iss
 if ($LASTEXITCODE) { throw 'Making the installer failed.' }
 Move-Item -Force dist\ledge.exe "dist\Ledge-$version-Portable.exe"
+# Open copies of Ledge read this from the newest release, so upload it with the two downloads.
+$hash = (Get-FileHash "dist\Ledge-$version-Portable.exe").Hash.ToLower()
+[IO.File]::WriteAllText("$PWD\dist\update.txt", "version=$version`nsha256=$hash`n")
 Get-ChildItem "dist\Ledge-$version-*.exe" | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }

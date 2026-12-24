@@ -3,13 +3,14 @@
 //! - `app`: state, input and commands      - `view`: draws each frame
 //! - `gfx`, `theme`, `anim`: drawing, colours and motion
 //! - `model`, `settings`, `input`: plain data and logic
-//! - `shell`, `com`, `images`, `undo`: everything that talks to Windows
+//! - `shell`, `com`, `images`, `undo`, `folders`, `update`: everything that talks to Windows
 
 #![windows_subsystem = "windows"]
 
 mod anim;
 mod app;
 mod com;
+mod folders;
 mod gfx;
 mod images;
 mod input;
@@ -18,8 +19,14 @@ mod settings;
 mod shell;
 mod theme;
 mod undo;
+mod update;
 mod view;
 
 fn main() {
+    // The uninstaller asks for this.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--release-folders") {
+        return folders::release();
+    }
     app::run();
+    update::finish();
 }

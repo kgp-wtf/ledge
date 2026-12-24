@@ -13,7 +13,7 @@ Get either file from the [latest release](https://github.com/kgp-wtf/ledge/relea
 - **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
   and an uninstaller. It doesn't need administrator rights.
 - **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
-  a folder to open: `Ledge-1.0.0-Portable.exe "D:\some\folder"`.
+  a folder to open: `Ledge-1.2.0-Portable.exe "D:\some\folder"`.
 
 The files aren't signed, so Windows may say it protected your PC. If you trust
 this project, choose More info, then Run anyway. You can also build it yourself.
@@ -26,6 +26,15 @@ this project, choose More info, then Run anyway. You can also build it yourself.
   folders inside it as well.
 - Drag files to a folder, sidebar place, tab or path step. Dragging moves within
   a drive and copies between drives; hold Ctrl to copy or Shift to move.
+- **Open folders with Ledge** in the `...` menu makes Windows use Ledge for folders,
+  drives and Win+E. It changes settings for your account only, and turning it off
+  or uninstalling puts them back. Some apps still open Windows Explorer directly.
+- With many tabs open, turn the mouse wheel over them to scroll. Right-click a tab to
+  close all the others.
+- **Ledge updates itself.** About once a day it asks GitHub for the newest release,
+  checks the download's SHA-256 and replaces its own file. Open windows carry on, and
+  new ones use the new version. Turn off **Update automatically** in the `...` menu if
+  you'd rather not. A portable file keeps its name, whatever version it is.
 - The sidebar shows the free space on each drive, and the way to the open folder
   below the place it is in. Click the arrow to hide or show that.
 - Right-click a folder to pin it to the sidebar. "Show Windows menu" opens the
@@ -41,7 +50,7 @@ this project, choose More info, then Run anyway. You can also build it yourself.
 ## Known limits
 
 - Screen readers can't read the window, because Ledge draws everything itself.
-- There is no redo, and no automatic updates.
+- There is no redo.
 - Only tried on Windows 11.
 
 ## Keys
@@ -65,7 +74,7 @@ this project, choose More info, then Run anyway. You can also build it yourself.
     cargo build --release
     cargo test
 
-`release.ps1` makes the two downloads. It needs [Inno Setup](https://jrsoftware.org/isinfo.php).
+`release.ps1` makes the two downloads, and the `update.txt` that must be released with them. It needs [Inno Setup](https://jrsoftware.org/isinfo.php).
 
 If `cargo test` says it can't find a path, the project folder's path is too long
 for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
@@ -73,7 +82,7 @@ for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
 - `app.rs` state, input and commands; `view.rs` draws each frame
 - `gfx.rs`, `theme.rs`, `anim.rs` drawing, colours and motion
 - `model.rs`, `settings.rs`, `input.rs` plain data and logic
-- `shell.rs`, `com.rs`, `images.rs`, `undo.rs` everything that talks to Windows
+- `shell.rs`, `com.rs`, `images.rs`, `undo.rs`, `folders.rs`, `update.rs` everything that talks to Windows
 
 ## Licence
 

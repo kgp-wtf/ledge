@@ -438,6 +438,17 @@ pub fn format_time(filetime: u64) -> String {
 }
 
 /// Turns what was typed in the address bar into a full path.
+/// The folder a program was started with. Windows passes a drive as "C:\", where
+/// the backslash turns the closing quote into a part of the text.
+pub fn start_folder(arg: &OsStr) -> Option<PathBuf> {
+    let text = arg.to_string_lossy();
+    match text.strip_suffix('"') {
+        Some(cut) => resolve_input(cut, Path::new("")),
+        None if text.ends_with(':') => resolve_input(&text, Path::new("")),
+        None => std::path::absolute(arg).ok(),
+    }
+}
+
 pub fn resolve_input(input: &str, current: &Path) -> Option<PathBuf> {
     let text = input.trim().trim_matches('"').trim();
     if text.is_empty() {
@@ -498,6 +509,15 @@ pub fn from_wide(buffer: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_folders() {
+        let f = |s: &str| start_folder(OsStr::new(s)).unwrap();
+        assert_eq!(f("C:\""), Path::new(r"C:\"));
+        assert_eq!(f("D:"), Path::new(r"D:\"));
+        assert_eq!(f(r"C:\a b"), Path::new(r"C:\a b"));
+        assert_eq!(f("\\\\srv\\share\\\""), Path::new(r"\\srv\share\"));
+    }
 
     #[test]
     fn folders_below_a_place() {

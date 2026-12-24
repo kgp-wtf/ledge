@@ -38,3 +38,12 @@ Name: "{autodesktop}\Ledge"; Filename: "{app}\ledge.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\ledge.exe"; Description: "{cm:LaunchProgram,Ledge}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Earlier versions that an update could not remove yet.
+Type: files; Name: "{app}\ledge.exe.*.old"
+Type: files; Name: "{app}\ledge.exe.new"
+
+[UninstallRun]
+; Lets Windows Explorer open folders again, if this copy had taken over.
+Filename: "{app}\ledge.exe"; Parameters: "--release-folders"; RunOnceId: "ReleaseFolders"

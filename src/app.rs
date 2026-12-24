@@ -27,6 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{self, Fades, Spring, Tween};
 use crate::com::{self, DropAction, DropHooks, DropInfo};
+use crate::folders;
 use crate::gfx::{Bitmap, Gfx, Rect};
 use crate::images::Images;
 use crate::input::{EditKey, TextInput};
@@ -35,6 +36,7 @@ use crate::settings::{Settings, Theme};
 use crate::shell::{self, FileOp, Kind, Place};
 use crate::theme::Mood;
 use crate::undo::{self, Undo};
+use crate::update::{self, Outcome};
 
 const WM_EVENT: u32 = WM_APP + 1;
 const WM_FOLDER_CHANGED: u32 = WM_APP + 2;
@@ -52,6 +54,8 @@ pub const TOOLBAR: f32 = 46.0;
 pub const SIDEBAR: f32 = 204.0;
 pub const PREVIEW: f32 = 264.0;
 pub const GAP: f32 = 8.0;
+/// Room for a short name and the close button.
+const TAB_MIN: f32 = 120.0;
 pub const HEADER: f32 = 34.0;
 pub const ROW: f32 = 34.0;
 /// A folder on the way to the open one, in the sidebar.
@@ -96,6 +100,9 @@ pub enum Cmd {
     Refresh,
     NewTab,
     CloseTab,
+    /// A tab that need not be the open one.
+    CloseThis(u64),
+    CloseOthers(u64),
     NewMenu,
     MoreMenu,
     ContextMenu,
@@ -127,6 +134,10 @@ pub enum Cmd {
     WindowsMenu,
     ClearSearch,
     Undo,
+    /// Opens folders with Ledge everywhere in Windows.
+    Folders,
+    AutoUpdate,
+    CheckUpdates,
     Minimize,
     Maximize,
     CloseWindow,
@@ -179,6 +190,7 @@ enum Event {
     /// `left` is what still could not be undone.
     Undone { result: Result<String, String>, left: Option<Undo> },
     Drives(Vec<Entry>),
+    Updated { result: Result<Outcome, String>, asked: bool },
 }
 
 /// Slow or modal calls, run once `App` is no longer borrowed.
@@ -433,6 +445,10 @@ pub struct App {
     pub side_pill_h: Spring,
     pub side_scroll: Spring,
     pub tab_pill: (Spring, Spring),
+    /// How far the tabs are scrolled when they don't all fit.
+    pub tab_scroll: Spring,
+    /// The tab that was last scrolled into view.
+    tab_seen: u64,
     /// Set by the view when an image is still fading in.
     pub fading_images: bool,
     animating: bool,
@@ -550,14 +566,24 @@ pub fn run() {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         com::register_drop(hwnd, DropHooks { over: drag_over, leave: drag_leave, drop: drag_drop });
 
-        let start = std::env::args_os().nth(1).map(PathBuf::from);
-        let start = start.and_then(|p| std::path::absolute(p).ok()).unwrap_or_else(shell::home);
+        folders::repair();
+        let start = std::env::args_os().nth(1);
+        let start = start.and_then(|a| model::start_folder(&a)).unwrap_or_else(shell::home);
         with_app(|a| {
             a.set_up();
             a.add_tab(start);
         });
         place_window(hwnd);
         ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+
+        // Once the window has settled, so starting stays quick.
+        let (raw, updates) = (hwnd as isize, with_app(|a| a.settings.updates).unwrap_or(false));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            if let Some(result) = update::automatic(updates) {
+                post(raw, Event::Updated { result, asked: false });
+            }
+        });
 
         message_loop(hwnd);
         com::unregister_drop(hwnd);
@@ -743,6 +769,8 @@ impl App {
             side_pill_h: Spring::new(34.0),
             side_scroll: Spring::new(0.0),
             tab_pill: (Spring::new(0.0), Spring::new(0.0)),
+            tab_scroll: Spring::new(0.0),
+            tab_seen: 0,
             fading_images: false,
             animating: false,
             last_frame: Instant::now(),
@@ -821,7 +849,7 @@ impl App {
         moving |= self.menu_in.tick(dt);
         moving |= self.side_pill.tick(dt);
         moving |= self.side_scroll.tick(dt) | self.tree.tick(dt) | self.side_pill_h.tick(dt);
-        moving |= self.tab_pill.0.tick(dt) | self.tab_pill.1.tick(dt);
+        moving |= self.tab_pill.0.tick(dt) | self.tab_pill.1.tick(dt) | self.tab_scroll.tick(dt);
         for tab in &mut self.tabs {
             moving |= tab.scroll.tick(dt) | tab.x.tick(dt) | tab.w.tick(dt);
         }
@@ -1102,6 +1130,11 @@ impl App {
             }
             WM_MOUSEWHEEL => self.wheel((wp >> 16) as i16 as f32 / 120.0, wp & MK_CONTROL_BIT != 0),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Holding these down must not open or close dozens of tabs.
+                let repeat = lp & (1 << 30) != 0;
+                if repeat && key_down(VK_CONTROL) && matches!(wp as u16, VK_T | VK_W | VK_N) {
+                    return Some(0);
+                }
                 if !self.key(wp as u16) {
                     return None;
                 }
@@ -1269,7 +1302,7 @@ impl App {
     pub fn say(&mut self, text: &str, problem: bool) {
         self.toast = Some((text.to_string(), problem));
         self.shows.set("toast", true);
-        unsafe { SetTimer(self.hwnd, TIMER_TOAST, if problem { 5000 } else { 2200 }, None) };
+        unsafe { SetTimer(self.hwnd, TIMER_TOAST, if problem || text.len() > 45 { 5000 } else { 2200 }, None) };
         self.redraw();
     }
 
@@ -1473,6 +1506,9 @@ impl App {
             }
             return;
         }
+        if self.mouse.1 < TITLE {
+            return self.scroll_tabs(self.tab_scroll.target() - turns * TAB_MIN, false);
+        }
         if self.mouse.0 < SIDEBAR && self.mouse.1 > TITLE + TOOLBAR {
             let y = self.side_scroll.target() - turns * 60.0;
             self.side_scroll.set(y.clamp(0.0, self.side_room()));
@@ -1543,6 +1579,7 @@ impl App {
 
     fn drag_tab(&mut self, id: u64, x: f32) {
         let Some(at) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let x = x + self.tab_scroll.value();
         let over = self.tabs.iter().position(|t| x >= t.x.target() && x < t.x.target() + t.w.target());
         if let Some(over) = over.filter(|&o| o != at) {
             let tab = self.tabs.remove(at);
@@ -2070,6 +2107,13 @@ impl App {
                 }
                 self.open_menu(items, p, Some(path));
             }
+            Some(Hit::Tab(id) | Hit::TabClose(id)) => {
+                let items = vec![
+                    item("\u{E8BB}", "Close tab", "", Cmd::CloseThis(id)),
+                    enabled(item("", "Close other tabs", "", Cmd::CloseOthers(id)), self.tabs.len() > 1),
+                ];
+                self.open_menu(items, p, None);
+            }
             Some(Hit::Row(_) | Hit::Blank) => self.file_menu(p),
             _ => {}
         }
@@ -2134,6 +2178,7 @@ impl App {
             checked(item("", "File name extensions", "Ctrl+Shift+E", Cmd::Extensions), s.show_extensions),
             checked(item("", "Hidden files", "Ctrl+H", Cmd::Hidden), s.show_hidden),
             checked(item("", "Preview pane", "Alt+P", Cmd::Preview), s.preview),
+            checked(item("", "Open folders with Ledge", "", Cmd::Folders), folders::current().is_some()),
             MenuItem::Line,
         ];
         for (key, label) in [
@@ -2152,6 +2197,9 @@ impl App {
         ] {
             items.push(checked(item("", label, "", Cmd::Theme(theme)), s.theme == theme));
         }
+        items.push(MenuItem::Line);
+        items.push(checked(item("", "Update automatically", "", Cmd::AutoUpdate), s.updates));
+        items.push(item("", "Check for updates", "", Cmd::CheckUpdates));
         self.open_menu(items, self.below(Cmd::MoreMenu), None);
     }
 
@@ -2194,6 +2242,13 @@ impl App {
             }
             Cmd::NewTab => self.add_tab(here),
             Cmd::CloseTab => self.close_tab(self.tab().id),
+            Cmd::CloseThis(id) => self.close_tab(id),
+            Cmd::CloseOthers(id) => {
+                self.activate(id);
+                self.tabs.retain(|t| t.id == id);
+                self.active = 0;
+                self.layout_tabs(false);
+            }
             Cmd::NewMenu => {
                 let items = vec![
                     item("\u{E8F4}", "Folder", "Ctrl+Shift+N", Cmd::NewFolder),
@@ -2382,6 +2437,30 @@ impl App {
                 self.effects.push(Effect::WindowsMenu(paths, at));
             }
             Cmd::Undo => self.undo_last(),
+            Cmd::Folders => {
+                if folders::current().is_some() {
+                    folders::turn_off();
+                    self.say("Windows opens folders the way it did before", false);
+                } else if folders::turn_on() {
+                    let installed = std::env::current_exe().is_ok_and(|e| e.with_file_name("unins000.exe").exists());
+                    self.say(if installed {
+                        "Windows now opens folders with Ledge"
+                    } else {
+                        "Windows now opens folders with Ledge. Turn this off before you delete the app."
+                    }, false);
+                } else {
+                    self.say("Windows didn't allow that change.", true);
+                }
+            }
+            Cmd::AutoUpdate => {
+                self.settings.updates = !self.settings.updates;
+                self.settings.save();
+            }
+            Cmd::CheckUpdates => {
+                self.say("Checking for updates...", false);
+                let hwnd = self.hwnd as isize;
+                std::thread::spawn(move || post(hwnd, Event::Updated { result: update::check_now(), asked: true }));
+            }
             Cmd::Minimize | Cmd::Maximize | Cmd::CloseWindow => {
                 let action = match cmd {
                     Cmd::Minimize => SC_MINIMIZE,
@@ -2648,8 +2727,8 @@ impl App {
             return;
         }
         // Leaves room for the new-tab button and the window buttons.
-        let room = (self.size.0 - GAP - 42.0 - 156.0).max(100.0);
-        let w = (room / self.tabs.len() as f32).min(210.0);
+        let room = self.tab_room();
+        let w = (room / self.tabs.len() as f32).clamp(TAB_MIN, 210.0);
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let x = GAP + i as f32 * w;
             if jump {
@@ -2668,6 +2747,24 @@ impl App {
             self.tab_pill.0.set(x);
             self.tab_pill.1.set(w);
         }
+        let mut to = self.tab_scroll.target();
+        let id = self.tab().id;
+        if jump || id != self.tab_seen {
+            to = to.min(x - GAP).max(x - GAP + w - room);
+            self.tab_seen = id;
+        }
+        self.scroll_tabs(to, jump);
+    }
+
+    /// The width tabs may take, leaving some of the title bar to drag.
+    pub fn tab_room(&self) -> f32 {
+        (self.size.0 - GAP - 42.0 - 180.0).max(TAB_MIN)
+    }
+
+    fn scroll_tabs(&mut self, to: f32, jump: bool) {
+        let width: f32 = self.tabs.iter().map(|t| t.w.target()).sum();
+        let to = to.min(width - self.tab_room()).max(0.0);
+        if jump { self.tab_scroll.jump(to) } else { self.tab_scroll.set(to) }
         self.redraw();
     }
 
@@ -2792,6 +2889,16 @@ impl App {
                 self.drives = drives;
                 self.folder_shown();
             }
+            Event::Updated { result, asked } => match result {
+                Ok(Outcome::Installed(v)) => {
+                    self.say(&format!("Ledge {v} is ready. New windows will use it."), false);
+                }
+                Ok(Outcome::Current) if asked => {
+                    self.say(concat!("Ledge ", env!("CARGO_PKG_VERSION"), " is the latest version"), false);
+                }
+                Err(e) if asked => self.say(&e, true),
+                _ => {}
+            },
         }
     }
 
