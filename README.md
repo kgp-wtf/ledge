@@ -1,0 +1,83 @@
+# Ledge
+
+A lightweight, modern file explorer for Windows 11, written in Rust. One small
+.exe with no installer or runtime. It draws its own frosted-glass interface and
+follows the Windows dark or light theme.
+
+![Ledge showing a folder of pictures](assets/screenshot.png)
+
+## Download
+
+Get either file from the [latest release](https://github.com/kgp-wtf/ledge/releases/latest). Both are for 64-bit Windows 11.
+
+- **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
+  and an uninstaller. It doesn't need administrator rights.
+- **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
+  a folder to open: `Ledge-1.0.0-Portable.exe "D:\some\folder"`.
+
+The files aren't signed, so Windows may say it protected your PC. If you trust
+this project, choose More info, then Run anyway. You can also build it yourself.
+
+## Good to know
+
+- **File name extensions are hidden by default.** Show or hide them from the
+  `...` menu or with Ctrl+Shift+E. Unknown types always show theirs.
+- Typing in the search box filters the open folder. Press Enter to search the
+  folders inside it as well.
+- Drag files to a folder, sidebar place, tab or path step. Dragging moves within
+  a drive and copies between drives; hold Ctrl to copy or Shift to move.
+- The sidebar shows the free space on each drive, and the way to the open folder
+  below the place it is in. Click the arrow to hide or show that.
+- Right-click a folder to pin it to the sidebar. "Show Windows menu" opens the
+  full classic menu with entries from other programs.
+- Undo remembers the last 50 actions until you close the window. It never replaces
+  a file, and copies it takes back go to the Recycle Bin. Permanent deletes,
+  replaced or merged files, and actions from the Windows menu or other programs
+  can't be undone.
+- Animations follow Windows' "Animation effects" setting.
+- While open, the taskbar icon is light on a dark taskbar and dark on a light one.
+- Settings are kept in `%LOCALAPPDATA%\Ledge\settings.txt`.
+
+## Known limits
+
+- Screen readers can't read the window, because Ledge draws everything itself.
+- There is no redo, and no automatic updates.
+- Only tried on Windows 11.
+
+## Keys
+
+| Keys | Action |
+| --- | --- |
+| Enter / Ctrl+Enter / Backspace | Open / open in new tab / go up |
+| Alt+Left, Right, Up | Back, forward, up (mouse side buttons work too) |
+| Ctrl+T, W, Tab | New tab, close tab, next tab |
+| Ctrl+L / Ctrl+F | Address bar / search |
+| Ctrl+C, X, V | Copy, cut, paste (works with Windows Explorer) |
+| Ctrl+Z | Undo the last delete, move, copy, rename or new item |
+| F2 / Del / Shift+Del | Rename / Recycle Bin / delete permanently |
+| Ctrl+Shift+N / Ctrl+Shift+C | New folder / copy path |
+| Ctrl+Shift+E / Ctrl+H | File name extensions / hidden files |
+| Ctrl+1, Ctrl+2, Ctrl+wheel | List, grid, thumbnail size |
+| Alt+P / Alt+Enter / F5 | Preview pane / properties / refresh |
+
+## Building
+
+    cargo build --release
+    cargo test
+
+`release.ps1` makes the two downloads. It needs [Inno Setup](https://jrsoftware.org/isinfo.php).
+
+If `cargo test` says it can't find a path, the project folder's path is too long
+for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
+
+- `app.rs` state, input and commands; `view.rs` draws each frame
+- `gfx.rs`, `theme.rs`, `anim.rs` drawing, colours and motion
+- `model.rs`, `settings.rs`, `input.rs` plain data and logic
+- `shell.rs`, `com.rs`, `images.rs`, `undo.rs` everything that talks to Windows
+
+## Licence
+
+[MIT](LICENSE)
+
+Built with [windows-rs](https://github.com/microsoft/windows-rs) by Microsoft and
+[embed-manifest](https://crates.io/crates/embed-manifest), under their own licences.

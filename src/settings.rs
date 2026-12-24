@@ -1,0 +1,328 @@
+//! Remembers how the user likes the window: plain `key=value` lines.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::model::SortKey;
+
+const MAX_PINS: usize = 200;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Theme {
+    Auto,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Settings {
+    pub show_extensions: bool,
+    pub show_hidden: bool,
+    pub grid: bool,
+    pub zoom: u32,
+    pub preview: bool,
+    /// Whether the sidebar shows the way to the open folder.
+    pub tree: bool,
+    pub theme: Theme,
+    pub sort: SortKey,
+    pub descending: bool,
+    pub pins: Vec<PathBuf>,
+    /// Widths: modified, type, size.
+    pub columns: [f32; 3],
+    /// x, y, width, height.
+    pub window: Option<[i32; 4]>,
+    pub maximized: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            show_extensions: false,
+            show_hidden: false,
+            grid: false,
+            zoom: 96,
+            preview: false,
+            tree: true,
+            theme: Theme::Auto,
+            sort: SortKey::Name,
+            descending: false,
+            pins: Vec::new(),
+            columns: [150.0, 160.0, 84.0],
+            window: None,
+            maximized: false,
+        }
+    }
+}
+
+const THEMES: [(&str, Theme); 3] =
+    [("auto", Theme::Auto), ("dark", Theme::Dark), ("light", Theme::Light)];
+const SORTS: [(&str, SortKey); 4] = [
+    ("name", SortKey::Name),
+    ("modified", SortKey::Modified),
+    ("type", SortKey::Type),
+    ("size", SortKey::Size),
+];
+
+fn file() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("LEDGE_SETTINGS")
+        .or_else(|| Some(var("LOCALAPPDATA")?.join("Ledge").join("settings.txt")))
+}
+
+impl Settings {
+    /// Anything missing or unreadable keeps its default.
+    pub fn load() -> Self {
+        let Some(f) = file() else { return Self::default() };
+        // Before it was called Ledge.
+        let old = f.parent().and_then(Path::parent).map(|d| d.join("SwiftExplorer").join("settings.txt"));
+        match old.filter(|_| !f.exists()) {
+            Some(old) => Self::load_from(&old),
+            None => Self::load_from(&f),
+        }
+    }
+
+    pub fn save(&self) {
+        if let Some(f) = file() {
+            let _ = self.save_to(&f);
+        }
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let mut bytes = Vec::new();
+        if let Ok(f) = std::fs::File::open(path) {
+            let _ = f.take(1 << 20).read_to_end(&mut bytes);
+        }
+        Self::parse(&String::from_utf8_lossy(&bytes))
+    }
+
+    /// Writes a new file and swaps it in, so a crash can't leave half a file.
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut temp = path.as_os_str().to_owned();
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        temp.push(format!(".{}-{n}.tmp", std::process::id()));
+        let result = std::fs::write(&temp, self.to_text())
+            .and_then(|()| std::fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+
+    fn to_text(&self) -> String {
+        fn name<T: PartialEq>(list: &[(&'static str, T)], value: T) -> &'static str {
+            list.iter().find(|(_, v)| *v == value).map_or("", |(n, _)| *n)
+        }
+        let [a, b, c] = self.columns;
+        let mut out = format!(
+            "show_extensions={}\nshow_hidden={}\ngrid={}\nzoom={}\npreview={}\ntree={}\ntheme={}\n\
+             sort={}\ndescending={}\ncolumns={a},{b},{c}\nmaximized={}\n",
+            self.show_extensions,
+            self.show_hidden,
+            self.grid,
+            self.zoom,
+            self.preview,
+            self.tree,
+            name(&THEMES, self.theme),
+            name(&SORTS, self.sort),
+            self.descending,
+            self.maximized,
+        );
+        if let Some([x, y, w, h]) = self.window {
+            out += &format!("window={x},{y},{w},{h}\n");
+        }
+        for pin in &self.pins {
+            out += &format!("pin={}\n", escape(pin.as_os_str()));
+        }
+        out
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut s = Settings::default();
+        for line in text.trim_start_matches('\u{FEFF}').lines() {
+            let Some((key, raw)) = line.split_once('=') else { continue };
+            let value = raw.trim();
+            match key.trim() {
+                "show_extensions" => set_flag(&mut s.show_extensions, value),
+                "show_hidden" => set_flag(&mut s.show_hidden, value),
+                "grid" => set_flag(&mut s.grid, value),
+                "preview" => set_flag(&mut s.preview, value),
+                "tree" => set_flag(&mut s.tree, value),
+                "descending" => set_flag(&mut s.descending, value),
+                "maximized" => set_flag(&mut s.maximized, value),
+                "zoom" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        s.zoom = v.clamp(64, 200);
+                    }
+                }
+                "theme" => {
+                    if let Some((_, v)) = THEMES.iter().find(|(n, _)| *n == value) {
+                        s.theme = *v;
+                    }
+                }
+                "sort" => {
+                    if let Some((_, v)) = SORTS.iter().find(|(n, _)| *n == value) {
+                        s.sort = *v;
+                    }
+                }
+                "columns" => {
+                    if let Some(v) = numbers::<f32, 3>(value) {
+                        if v.iter().all(|w| w.is_finite()) {
+                            s.columns = v.map(|w| w.clamp(60.0, 400.0));
+                        }
+                    }
+                }
+                "window" => {
+                    // Windows reports about -32000 for a minimised window.
+                    s.window = numbers::<i32, 4>(value).filter(|[x, y, w, h]| {
+                        let position = -30_000..=100_000;
+                        let size = 100..=100_000;
+                        position.contains(x) && position.contains(y)
+                            && size.contains(w) && size.contains(h)
+                    });
+                }
+                "pin" => {
+                    // Not trimmed: spaces can be part of a path.
+                    let path = PathBuf::from(unescape(raw));
+                    if path.is_absolute() && !s.pins.contains(&path) && s.pins.len() < MAX_PINS {
+                        s.pins.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+fn set_flag(target: &mut bool, value: &str) {
+    if let Ok(v) = value.parse() {
+        *target = v;
+    }
+}
+
+fn numbers<T: std::str::FromStr, const N: usize>(value: &str) -> Option<[T; N]> {
+    let list: Vec<T> = value.split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+    list.try_into().ok()
+}
+
+/// Readable text; `%`, control characters and broken surrogates become %XXXX.
+fn escape(s: &OsStr) -> String {
+    let mut out = String::new();
+    for c in char::decode_utf16(s.encode_wide()) {
+        match c {
+            Ok(c) if c != '%' && !c.is_control() => out.push(c),
+            Ok(c) => out += &format!("%{:04X}", c as u32),
+            Err(e) => out += &format!("%{:04X}", e.unpaired_surrogate()),
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> OsString {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let code = rest
+            .strip_prefix('%')
+            .and_then(|r| r.get(..4))
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|h| u16::from_str_radix(h, 16).ok())
+            .filter(|&u| u != 0);
+        if let Some(code) = code {
+            out.push(code);
+            rest = &rest[5..];
+        } else {
+            out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    OsString::from_wide(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ledge-set-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sample() -> Settings {
+        let broken = OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD83D, 0x78, 0xDE00]);
+        Settings {
+            show_extensions: true,
+            show_hidden: true,
+            grid: true,
+            zoom: 128,
+            preview: true,
+            tree: false,
+            theme: Theme::Light,
+            sort: SortKey::Size,
+            descending: true,
+            pins: vec![
+                r"C:\".into(),
+                r"D:\a=b\100% ünï 😀 #;".into(),
+                r"C:\%0041\%zz%".into(),
+                r"C:\ends with a space ".into(),
+                r"\\server\share\x".into(),
+                "C:\\odd\u{85}\u{2028}name".into(),
+                broken.into(),
+            ],
+            columns: [60.0, 123.45, 400.0],
+            window: Some([-1200, 40, 900, 700]),
+            maximized: true,
+        }
+    }
+
+    /// The only test that touches the environment variable.
+    #[test]
+    fn round_trips_through_the_override() {
+        let d = temp("env");
+        let f = d.join("new folder").join("s.txt");
+        std::env::set_var("LEDGE_SETTINGS", &f);
+        assert_eq!(Settings::load(), Settings::default());
+        sample().save();
+        assert_eq!(Settings::load(), sample());
+        Settings::default().save(); // replaces the existing file
+        assert_eq!(Settings::load(), Settings::default());
+        assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn tolerates_junk() {
+        for text in ["", "\0\0\0", "====", "zoom", "zoom=\nzoom=-5\nzoom=1e9", "theme=pink\nsort=",
+            "columns=1,2\ncolumns=NaN,100,100\ncolumns=inf,1,1", "window=1,2,3\nwindow=a,b,c,d",
+            "window=-32000,-32000,900,700", "window=0,0,0,0", "pin=\npin=relative\\x\npin=%", "grid=yes"]
+        {
+            assert_eq!(Settings::parse(text), Settings::default(), "{text:?}");
+        }
+        let s = Settings::parse(
+            "\u{FEFF}zoom = 5000 \r\ngrid= true\r\njunk\r\ncolumns=1, 100 ,9999\r\npin=C:\\a\r\npin=C:\\a\r\n",
+        );
+        assert_eq!((s.zoom, s.grid, s.columns), (200, true, [60.0, 100.0, 400.0]));
+        assert_eq!(s.pins, [PathBuf::from(r"C:\a")]);
+        assert_eq!(Settings::parse("zoom=1").zoom, 64);
+    }
+
+    #[test]
+    fn survives_bad_files() {
+        let d = temp("bad");
+        let f = d.join("s.txt");
+        std::fs::write(&f, [0xFF, 0xFE, 0, 10, b'g', b'r', b'i', b'd', b'=', b't', b'r', b'u', b'e', 10, 0xC3]).unwrap();
+        assert!(Settings::load_from(&f).grid);
+        assert_eq!(Settings::load_from(&d), Settings::default()); // a folder
+        assert!(Settings::default().save_to(&d).is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
