@@ -772,9 +772,9 @@ impl App {
         }
         let r = Rect::new(card.x + 18.0, y, card.w - 36.0, FOOTER);
         g.text(&text, r, Font::Small, p.dim, Align::Left);
-        if let Some(free) = t.free {
-            g.text(&format!("{} free", model::format_size(free)), r, Font::Small, p.dim, Align::Right);
-        }
+        let free = t.free.map_or(String::new(), |f| format!("{} free", model::format_size(f)));
+        g.text(&free, r, Font::Small, p.dim, Align::Right);
+        self.footer = (g.measure(&text, Font::Small), g.measure(&free, Font::Small));
     }
 
     /// A light that sweeps along the top while loading or searching.
@@ -885,7 +885,7 @@ impl App {
 
     // ---- things that float above -------------------------------------------
 
-    /// The bar of actions that rises when something is selected.
+    /// What can be done with the selection, in the bottom line.
     fn paint_dock(&mut self, g: &Gfx, p: &Palette) {
         let t = self.tab();
         let picked = t.selected.len();
@@ -897,50 +897,47 @@ impl App {
         if shown <= 0.0 {
             return;
         }
-        let mut buttons = vec![];
-        if picked > 0 || !on {
-            buttons.push(("\u{E8E5}", "Open", Cmd::Open));
-            buttons.push(("\u{E8C6}", "Cut", Cmd::Cut));
-            buttons.push(("\u{E8C8}", "Copy", Cmd::Copy));
-            if picked == 1 {
-                buttons.push(("\u{E8AC}", "Rename", Cmd::Rename));
-            }
-            buttons.push(("\u{E74D}", "Delete", Cmd::Delete));
-        } else {
-            buttons.push(("\u{E77F}", "Paste here", Cmd::Paste));
-        }
-        let widths: Vec<f32> = buttons.iter().map(|b| g.measure(b.1, Font::Small) + 46.0).collect();
-        let w = widths.iter().sum::<f32>() + 12.0;
-        let v = self.geometry().view;
-        let r = Rect::new(v.x + (v.w - w) / 2.0, v.bottom() - 52.0, w, 42.0);
-        if r.w > v.w {
-            return;
-        }
-        let glass = g.glass(r, 21.0, p);
-        let part = shown < 1.0;
-        if part {
-            g.push_fade(shown, 0.0, 18.0 * (1.0 - shown), 0.96 + 0.04 * shown, r.center());
-        }
-        g.shadow(r, 21.0, 14.0, BLACK.alpha(if p.dark { 0.35 } else { 0.16 }));
-        g.pane(glass.as_ref(), r, 21.0, p);
+        let card = self.card();
+        // While fading out it stays as it was.
         if on {
-            self.add_hit(r, Hit::Shield);
+            let mut buttons = vec![];
+            if picked > 0 {
+                buttons.push(("\u{E8E5}", "Open", Cmd::Open));
+                buttons.push(("\u{E8C6}", "Cut", Cmd::Cut));
+                buttons.push(("\u{E8C8}", "Copy", Cmd::Copy));
+                if picked == 1 {
+                    buttons.push(("\u{E8AC}", "Rename", Cmd::Rename));
+                }
+                buttons.push(("\u{E74D}", "Delete", Cmd::Delete));
+            } else {
+                buttons.push(("\u{E77F}", "Paste here", Cmd::Paste));
+            }
+            let widths = buttons.iter().map(|b| g.measure(b.1, Font::Small) + 40.0).collect();
+            // Between the texts on both sides.
+            let (left, right) = (self.footer.0 + 32.0, card.w - self.footer.1 - 32.0);
+            self.dock = Dock::new(buttons, widths, card.w, left, right);
         }
-        let mut x = r.x + 6.0;
-        for ((glyph, label, cmd), w) in buttons.into_iter().zip(widths) {
-            let b = Rect::new(x, r.y + 5.0, w, 32.0);
+        let Dock { buttons, x, labels } = self.dock.clone();
+        let mut x = card.x + x;
+        if shown < 1.0 {
+            g.push_fade(shown, 0.0, 0.0, 1.0, card.center());
+        }
+        for (glyph, label, cmd, w) in buttons {
+            let b = Rect::new(x, card.bottom() - FOOTER + 4.0, w, FOOTER - 8.0);
             x += w;
             let hit = Hit::Dock(cmd);
-            self.glow(g, p, b, 16.0, &hit);
+            self.glow(g, p, b, 8.0, &hit);
             let over = self.hovers.get(&hit);
             let accent = if cmd == Cmd::Delete { p.danger } else { p.accent };
-            g.text(glyph, Rect::new(b.x + 8.0, b.y, 24.0, b.h), Font::Icon, p.text.mix(accent, over), Align::Center);
-            g.text(label, Rect::new(b.x + 34.0, b.y, b.w - 38.0, b.h), Font::Small, p.text, Align::Left);
+            g.text(glyph, Rect::new(b.x + 5.0, b.y, 24.0, b.h), Font::Icon, p.text.mix(accent, over), Align::Center);
+            if labels {
+                g.text(label, Rect::new(b.x + 31.0, b.y, b.w - 33.0, b.h), Font::Small, p.text, Align::Left);
+            }
             if on {
                 self.add_hit(b, hit);
             }
         }
-        if part {
+        if shown < 1.0 {
             g.pop_fade();
         }
     }
@@ -1063,6 +1060,8 @@ impl App {
                 Cmd::ClearSearch => "Clear search",
                 _ => return None,
             },
+            // Only where there is no room for its name.
+            Hit::Dock(cmd) if !self.dock.labels => self.dock.buttons.iter().find(|b| b.2 == *cmd)?.1,
             Hit::Side(i) => {
                 let path = &self.side.get(*i)?.path;
                 return (!path.as_os_str().is_empty()).then(|| path.display().to_string());

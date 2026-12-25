@@ -56,8 +56,7 @@ pub fn automatic(enabled: bool) -> Option<Result<Outcome, String>> {
     let _only = Only::new()?;
     let exe = std::env::current_exe().ok()?;
     tidy(&exe);
-    let recent = stamp().and_then(|f| fs::metadata(f).ok()?.modified().ok()?.elapsed().ok());
-    if !enabled || cfg!(debug_assertions) || recent.is_some_and(|age| age < EVERY) {
+    if !enabled || cfg!(debug_assertions) || stamp().is_some_and(|f| recent(&f)) {
         return None;
     }
     Some(run(&exe))
@@ -74,7 +73,7 @@ fn run(exe: &Path) -> Result<Outcome, String> {
     let (version, hash) = parse(&String::from_utf8_lossy(&text)).ok_or(OFFLINE)?;
     if let Some(f) = stamp() {
         let _ = f.parent().map(fs::create_dir_all);
-        let _ = fs::write(f, "");
+        mark(&f);
     }
     if Some(version) <= numbers(env!("CARGO_PKG_VERSION")) {
         return Ok(Outcome::Current);
@@ -148,6 +147,16 @@ fn relabel(key: &str, exe: &Path, version: &str) {
 /// Its age tells when the last check was.
 fn stamp() -> Option<PathBuf> {
     Some(settings::file()?.with_file_name("last-update-check"))
+}
+
+fn recent(stamp: &Path) -> bool {
+    let age = || fs::metadata(stamp).ok()?.modified().ok()?.elapsed().ok();
+    age().is_some_and(|age| age < EVERY)
+}
+
+/// Not empty: writing nothing to an empty file leaves its time as it was.
+fn mark(stamp: &Path) {
+    let _ = fs::write(stamp, env!("CARGO_PKG_VERSION"));
 }
 
 fn numbers(text: &str) -> Option<Version> {
@@ -265,6 +274,22 @@ fn fetch(url: &str, limit: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_once_a_day() {
+        let file = std::env::temp_dir().join(format!("ledge-stamp-{}", std::process::id()));
+        assert!(!recent(&file));
+        // Empty, as older versions left it, and then as this one does.
+        fs::write(&file, "").unwrap();
+        for _ in 0..2 {
+            let old = std::time::SystemTime::now() - EVERY * 2;
+            fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+            assert!(!recent(&file));
+            mark(&file);
+            assert!(recent(&file));
+        }
+        fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn reads_the_release_file() {

@@ -71,11 +71,11 @@ pub const HEADER: f32 = 34.0;
 pub const ROW: f32 = 34.0;
 /// A folder on the way to the open one, in the sidebar.
 pub const BRANCH: f32 = 30.0;
-pub const FOOTER: f32 = 30.0;
+pub const FOOTER: f32 = 38.0;
 /// A group's heading among the files.
 pub const GROUP: f32 = 36.0;
 /// Room under the last row, so the action bar never covers it.
-pub const TAIL: f32 = 60.0;
+pub const TAIL: f32 = 24.0;
 
 pub const ADDRESS: usize = 0;
 pub const SEARCH: usize = 1;
@@ -444,6 +444,32 @@ struct Press {
     cols: Vec<SortKey>,
 }
 
+/// The buttons in the bottom line.
+#[derive(Clone, Default)]
+pub struct Dock {
+    /// Symbol, name, command and width.
+    pub buttons: Vec<(&'static str, &'static str, Cmd, f32)>,
+    /// Where the first one starts, from the left of the card.
+    pub x: f32,
+    /// Whether there is room for their names.
+    pub labels: bool,
+}
+
+impl Dock {
+    /// In the middle of `all` if possible, but always between `left` and `right`.
+    pub fn new(buttons: Vec<(&'static str, &'static str, Cmd)>, widths: Vec<f32>, all: f32, left: f32, right: f32) -> Dock {
+        let room = right - left;
+        let labels = widths.iter().sum::<f32>() <= room;
+        let one = |(b, w): ((_, _, _), f32)| (b.0, b.1, b.2, if labels { w } else { 34.0 });
+        let buttons: Vec<_> = buttons.into_iter().zip(widths).map(one).collect();
+        let w = buttons.iter().map(|b| b.3).sum::<f32>();
+        if w > room {
+            return Dock::default();
+        }
+        Dock { buttons, x: ((all - w) / 2.0).min(right - w).max(left), labels }
+    }
+}
+
 /// Rubber-band selection, in list content coordinates.
 pub struct Band {
     pub from: (f32, f32),
@@ -627,6 +653,9 @@ pub struct App {
     tab_seen: u64,
     /// Set by the view when an image is still fading in.
     pub fading_images: bool,
+    /// Widths of the texts at both ends of the bottom line.
+    pub footer: (f32, f32),
+    pub dock: Dock,
     animating: bool,
     last_frame: Instant,
 
@@ -952,6 +981,8 @@ impl App {
             songs: HashMap::new(),
             tab_seen: 0,
             fading_images: false,
+            footer: (0.0, 0.0),
+            dock: Dock::default(),
             animating: false,
             last_frame: Instant::now(),
             effects: Vec::new(),
@@ -1120,8 +1151,8 @@ impl App {
         let at = self.tab().scroll.target();
         if top < at {
             self.scroll_to(top - 4.0, false);
-        } else if bottom + 48.0 > at + g.view.h {
-            self.scroll_to(bottom + 48.0 - g.view.h, false);
+        } else if bottom + 4.0 > at + g.view.h {
+            self.scroll_to(bottom + 4.0 - g.view.h, false);
         }
     }
 
@@ -4079,6 +4110,21 @@ mod tests {
             .collect();
         let view = Rect::new(0.0, 100.0, 400.0, 300.0);
         (Geometry { view, cols, cell: (400.0 / cols as f32, 50.0), list: cols == 1, groups: groups.into() }, at)
+    }
+
+    #[test]
+    fn buttons_in_the_bottom_line() {
+        let at = |all: f32, left: f32, right: f32| {
+            let d = Dock::new(vec![("", "Open", Cmd::Open), ("", "Cut", Cmd::Cut)], vec![80.0, 70.0], all, left, right);
+            let w = d.buttons.iter().map(|b| b.3).sum::<f32>();
+            assert!(d.buttons.is_empty() || (d.x >= left && d.x + w <= right));
+            (d.x, w, d.labels)
+        };
+        assert_eq!(at(900.0, 200.0, 800.0), (375.0, 150.0, true));
+        // Off the middle if the text on one side is long, then without names.
+        assert_eq!(at(500.0, 200.0, 400.0), (200.0, 150.0, true));
+        assert_eq!(at(400.0, 200.0, 300.0), (200.0, 68.0, false));
+        assert_eq!(at(300.0, 200.0, 250.0).1, 0.0);
     }
 
     #[test]

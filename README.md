@@ -13,7 +13,7 @@ Get either file from the [latest release](https://github.com/kgp-wtf/ledge/relea
 - **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
   and an uninstaller. It doesn't need administrator rights.
 - **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
-  a folder to open: `Ledge-1.5.1-Portable.exe "D:\some\folder"`.
+  a folder to open: `Ledge-1.5.2-Portable.exe "D:\some\folder"`.
 
 The files aren't signed, so Windows may say it protected your PC. If you trust
 this project, choose More info, then Run anyway. You can also build it yourself.
