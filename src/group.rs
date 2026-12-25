@@ -3,9 +3,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
+#[cfg(target_os = "linux")]
+use crate::model::clock::{self, ticks, SYSTEMTIME};
+#[cfg(all(test, target_os = "linux"))]
+use crate::model::clock::from_ticks;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::GetLocaleInfoEx;
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+#[cfg(windows)]
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -60,6 +68,14 @@ const DATES: [&str; 8] = [
 pub struct Dates([u64; 7]);
 
 impl Dates {
+    #[cfg(target_os = "linux")]
+    pub fn now() -> Self {
+        // `ticks` takes local time as it is, and `from_local` finds the moment it stands for.
+        let day = |t: u64| clock::from_local(&clock::from_ticks(t)).unwrap_or(t);
+        Dates(starts(&clock::now(), clock::first_day()).map(day))
+    }
+
+    #[cfg(windows)]
     pub fn now() -> Self {
         unsafe {
             let mut today: SYSTEMTIME = std::mem::zeroed();
@@ -97,12 +113,14 @@ fn starts(today: &SYSTEMTIME, first: u32) -> [u64; 7] {
     [now, now - DAY, week, week - 7 * DAY, day(y, m, 1), last_month, day(y, 1, 1)]
 }
 
+#[cfg(windows)]
 fn ticks(t: &SYSTEMTIME) -> u64 {
     let mut f = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { SystemTimeToFileTime(t, &mut f) };
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
 }
 
+#[cfg(windows)]
 fn from_ticks(t: u64) -> SYSTEMTIME {
     let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
     unsafe {

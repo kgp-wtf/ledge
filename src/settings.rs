@@ -2,12 +2,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::group::GroupBy;
-use crate::model::{SortKey, COLUMNS};
+use crate::model::{self, SortKey, COLUMNS};
 
 const MAX_PINS: usize = 200;
 
@@ -103,8 +102,14 @@ const GROUPS: [(&str, GroupBy); 5] = [
 
 pub fn file() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    var("LEDGE_SETTINGS")
-        .or_else(|| Some(var("LOCALAPPDATA")?.join("Ledge").join("settings.txt")))
+    #[cfg(windows)]
+    let folder = || Some(var("LOCALAPPDATA")?.join("Ledge"));
+    #[cfg(target_os = "linux")]
+    let folder = || {
+        let own = var("XDG_CONFIG_HOME").filter(|d| d.is_absolute());
+        Some(own.or_else(|| Some(var("HOME")?.join(".config")))?.join("ledge"))
+    };
+    var("LEDGE_SETTINGS").or_else(|| Some(folder()?.join("settings.txt")))
 }
 
 impl Settings {
@@ -328,7 +333,7 @@ fn numbers<T: std::str::FromStr, const N: usize>(value: &str) -> Option<[T; N]> 
 /// Readable text; `%`, control characters and broken surrogates become %XXXX.
 pub fn escape(s: &OsStr) -> String {
     let mut out = String::new();
-    for c in char::decode_utf16(s.encode_wide()) {
+    for c in char::decode_utf16(model::units(s)) {
         match c {
             Ok(c) if c != '%' && !c.is_control() => out.push(c),
             Ok(c) => out += &format!("%{:04X}", c as u32),
@@ -356,7 +361,7 @@ pub fn unescape(s: &str) -> OsString {
             rest = &rest[c.len_utf8()..];
         }
     }
-    OsString::from_wide(&out)
+    model::os(&out)
 }
 
 #[cfg(test)]
@@ -369,9 +374,19 @@ mod tests {
         d
     }
 
+    /// The same paths, made whole ones on Linux.
+    fn rooted(mut s: Settings) -> Settings {
+        if cfg!(target_os = "linux") {
+            let all = s.grids.iter_mut().chain(&mut s.pins).chain(&mut s.pin_files);
+            let all = all.chain(s.groups.iter_mut().map(|g| &mut g.0)).chain(s.shown.iter_mut().map(|g| &mut g.0));
+            all.for_each(|p| *p = Path::new("/").join(&p));
+        }
+        s
+    }
+
     fn sample() -> Settings {
-        let broken = OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD83D, 0x78, 0xDE00]);
-        Settings {
+        let broken = model::os(&if cfg!(windows) { [0x43, 0x3A, 0x5C, 0xD83D, 0x78, 0xDE00] } else { [0x2F, 0x3A, 0x5C, 0xDCFF, 0x78, 0xDC80] });
+        rooted(Settings {
             show_extensions: true,
             show_hidden: true,
             zoom: 128,
@@ -400,7 +415,7 @@ mod tests {
             shown: vec![(r"D:\a b\100%".into(), vec![SortKey::Artist, SortKey::Size]), (r"C:\".into(), vec![])],
             window: Some([-1200, 40, 900, 700]),
             maximized: true,
-        }
+        })
     }
 
     /// The only test that touches the environment variable.
@@ -432,10 +447,12 @@ mod tests {
             assert_eq!(Settings::parse(text), Settings::default(), "{text:?}");
         }
         let s = Settings::parse(
-            "\u{FEFF}zoom = 5000 \r\nshow_hidden= true\r\njunk\r\ncolumns=1, 100 ,9999\r\npin=C:\\a\r\npin=C:\\a\r\n",
+            "\u{FEFF}zoom = 5000 \r\nshow_hidden= true\r\njunk\r\ncolumns=1, 100 ,9999\r\npin=C:\\a\r\npin=C:\\a\r\n"
+                .replace("C:", if cfg!(windows) { "C:" } else { "/C:" })
+                .as_str(),
         );
         assert_eq!((s.zoom, s.show_hidden, &s.columns[5..]), (200, true, &[40.0, 100.0, 400.0][..]));
-        assert_eq!(s.pins, [PathBuf::from(r"C:\a")]);
+        assert_eq!(s.pins, [PathBuf::from(if cfg!(windows) { r"C:\a" } else { r"/C:\a" })]);
         assert_eq!(Settings::parse("zoom=1").zoom, 64);
     }
 

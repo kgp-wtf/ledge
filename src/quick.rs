@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn survives_a_round_trip_and_junk() {
         let mut list = Vec::new();
-        add(&mut list, Path::new("C:\\a b\\100% ü "), 5);
+        add(&mut list, Path::new(if cfg!(windows) { "C:\\a b\\100% ü " } else { "/a b/100% ü " }), 5);
         let back = parse(&to_text(&list));
         assert_eq!((back[0].path.clone(), back[0].last, back[0].score), (list[0].path.clone(), 5, 1.0));
         assert!(parse("\n1\n1 2\nx 1 C:\\a\n1 NaN C:\\a\n1 -1 C:\\a\n1 1 relative\n").is_empty());

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Ledge
+GenericName=File Manager
+Comment=Browse and organize your files
+Exec=ledge %f
+Icon=ledge
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=files;folders;explorer;
+StartupNotify=true
+StartupWMClass=ledge

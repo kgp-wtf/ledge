@@ -4,20 +4,19 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use windows_sys::Win32::Graphics::Gdi::HDC;
-
 use crate::app::*;
 use crate::gfx::{Align, Font, Gfx, Rect};
 use crate::images::ImageKey;
 use crate::model::{self, SortKey};
 use crate::shell;
 use crate::theme::{self, Color, Palette};
+use crate::window;
 
 const WHITE: Color = Color::hex(0xFFFFFF);
 const BLACK: Color = Color::hex(0x000000);
 
 impl App {
-    pub fn paint(&mut self, hdc: HDC) {
+    pub fn paint(&mut self) {
         let (w, h) = self.size;
         if w < 1.0 || h < 1.0 {
             return;
@@ -41,15 +40,20 @@ impl App {
         self.paint_toast(&g, &p);
         self.paint_menu(&g, &p);
         self.paint_tip(&g, &p);
-        g.end(hdc);
+        #[cfg(target_os = "linux")]
+        self.paint_sheet(&g, &p);
+        #[cfg(windows)]
+        g.end(window::canvas());
+        #[cfg(not(windows))]
+        g.end(|w, h, pixels| window::present(self.hwnd, w, h, pixels));
     }
 
-    fn add_hit(&mut self, r: Rect, hit: Hit) {
+    pub fn add_hit(&mut self, r: Rect, hit: Hit) {
         self.hits.push((r, hit));
     }
 
     /// Hover and press glow behind anything clickable.
-    fn glow(&self, g: &Gfx, p: &Palette, r: Rect, radius: f32, hit: &Hit) {
+    pub fn glow(&self, g: &Gfx, p: &Palette, r: Rect, radius: f32, hit: &Hit) {
         let (over, down) = (self.hovers.get(hit), self.presses.get(hit));
         if over > 0.0 {
             g.fill(r, radius, faded(p.hover, over));
@@ -230,7 +234,7 @@ impl App {
                 (label, a.to_path_buf())
             })
             .collect();
-        parts.push(("This PC".into(), PathBuf::new()));
+        parts.push((PC.into(), PathBuf::new()));
         // `parts` runs from the open folder outwards: keep as many as fit.
         let mut room = bar.w - 44.0;
         let mut shown = Vec::new();
@@ -678,6 +682,9 @@ impl App {
             return;
         }
         // Programs and shortcuts have their own icon; the rest share by type.
+        #[cfg(target_os = "linux")]
+        let own = matches!(ext, "desktop" | "") && shell::is_local(path);
+        #[cfg(windows)]
         let own = matches!(ext, "exe" | "lnk" | "ico" | "url" | "scr" | "msi" | "appref-ms") && shell::is_local(path);
         let key = if own {
             ImageKey::Icon { path: path.clone(), px }

@@ -7,26 +7,14 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::*;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::Storage::FileSystem::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::*;
-use windows_sys::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::Ime::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
 use crate::anim::{self, Fades, Spring, Tween};
 use crate::com::{self, DropAction, DropHooks, DropInfo};
+use crate::events::keys::*;
 use crate::folders;
 use crate::group::{self, Group, GroupBy};
 use crate::gfx::{Bitmap, Gfx, Rect};
@@ -41,10 +29,7 @@ use crate::theme::Mood;
 use crate::archive::{self, Failure};
 use crate::undo::{self, Undo};
 use crate::update::{self, Outcome};
-
-const WM_EVENT: u32 = WM_APP + 1;
-const WM_FOLDER_CHANGED: u32 = WM_APP + 2;
-const WM_IMAGES: u32 = WM_APP + 3;
+use crate::window::{self, key_down, Cursor, Frame, Handle, Hooks, Input, Start};
 
 const TIMER_FRAME: usize = 1;
 const TIMER_CARET: usize = 2;
@@ -54,6 +39,12 @@ const TIMER_TOAST: usize = 4;
 const TIMER_VISIT: usize = 5;
 /// Plus the tab's id.
 const TIMER_REFRESH: usize = 1000;
+/// How far a file action is.
+#[cfg(target_os = "linux")]
+pub const TIMER_OP: usize = 6;
+
+/// The page with all drives.
+pub const PC: &str = if cfg!(windows) { "This PC" } else { "Computer" };
 
 pub const TITLE: f32 = 44.0;
 pub const TOOLBAR: f32 = 46.0;
@@ -146,12 +137,15 @@ pub enum Cmd {
     Terminal,
     Pin,
     Unpin,
+    #[cfg(windows)]
     WindowsMenu,
     ClearSearch,
     Undo,
     /// Opens folders with Ledge everywhere in Windows.
     Folders,
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // the package manager does it
     AutoUpdate,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     CheckUpdates,
     SortMenu,
     GroupMenu,
@@ -182,6 +176,14 @@ pub enum Cmd {
     Minimize,
     Maximize,
     CloseWindow,
+    /// The answers to a question.
+    #[cfg(target_os = "linux")]
+    Yes,
+    #[cfg(target_os = "linux")]
+    No,
+    /// Opens a file with one of the programs offered.
+    #[cfg(target_os = "linux")]
+    App(usize),
 }
 
 pub enum MenuItem {
@@ -205,7 +207,7 @@ pub enum Focus {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Nav {
+pub enum Nav {
     New,
     Back,
     Forward,
@@ -213,7 +215,7 @@ enum Nav {
 }
 
 /// Results from background threads.
-enum Event {
+pub enum Event {
     Loaded {
         tab: u64,
         generation: u64,
@@ -239,6 +241,9 @@ enum Event {
     /// The folders used most, best first.
     Quick(Vec<PathBuf>),
     Updated { result: Result<Outcome, String>, asked: bool },
+    /// A name and what is known about it.
+    #[cfg(target_os = "linux")]
+    Details(String, Vec<(&'static str, String)>),
 }
 
 /// Slow or modal calls, run once `App` is no longer borrowed.
@@ -247,7 +252,8 @@ enum Effect {
     OpenMany(Vec<PathBuf>),
     Terminal(PathBuf),
     Drag(Vec<PathBuf>),
-    WindowsMenu(Vec<PathBuf>, POINT),
+    #[cfg(windows)]
+    WindowsMenu(Vec<PathBuf>, (i32, i32)),
     Close,
 }
 
@@ -265,7 +271,7 @@ pub struct Job {
     pub text: String,
     /// In thousandths; nothing until it has taken a moment.
     pub part: Option<u32>,
-    stop: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
 }
 
 pub struct SideItem {
@@ -313,7 +319,8 @@ pub struct Tab {
     pub x: Spring,
     pub w: Spring,
     generation: u64,
-    watcher: Option<Watcher>,
+    /// With its number.
+    watcher: Option<(usize, window::Watch)>,
     /// The columns wanted here, whether or not there is room for them.
     pub cols: Vec<SortKey>,
     reading: Option<Reading>,
@@ -326,7 +333,7 @@ impl Tab {
     pub fn title(&self) -> String {
         match self.path.file_name() {
             Some(n) => n.to_string_lossy().into_owned(),
-            None if self.is_pc() => "This PC".into(),
+            None if self.is_pc() => PC.into(),
             None => self.path.to_string_lossy().trim_end_matches('\\').to_string(),
         }
     }
@@ -373,65 +380,6 @@ impl Drop for Reading {
 }
 
 /// Tells us when an open folder changes; stops when dropped.
-struct Watcher {
-    id: usize,
-    stop: HANDLE,
-}
-
-impl Watcher {
-    fn start(hwnd: HWND, path: &Path, id: usize) -> Option<Watcher> {
-        unsafe {
-            let stop = CreateEventW(null(), 1, 0, null());
-            if stop.is_null() {
-                return None;
-            }
-            // The thread owns a duplicate, so closing ours can't race with it.
-            let mut theirs: HANDLE = null_mut();
-            let me = GetCurrentProcess();
-            if DuplicateHandle(me, stop, me, &mut theirs, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
-                CloseHandle(stop);
-                return None;
-            }
-            let (hwnd, theirs, path) = (hwnd as isize, theirs as isize, to_wide(path));
-            std::thread::spawn(move || {
-                let theirs = theirs as HANDLE;
-                let what = FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_DIR_NAME
-                    | FILE_NOTIFY_CHANGE_SIZE
-                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE;
-                let change = FindFirstChangeNotificationW(path.as_ptr(), 0, what);
-                if change != INVALID_HANDLE_VALUE {
-                    let handles = [theirs, change];
-                    while WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
-                        == WAIT_OBJECT_0 + 1
-                    {
-                        PostMessageW(hwnd as HWND, WM_FOLDER_CHANGED, id, 0);
-                        // Limits how often a busy folder can wake us.
-                        if WaitForSingleObject(theirs, 300) == WAIT_OBJECT_0
-                            || FindNextChangeNotification(change) == 0
-                        {
-                            break;
-                        }
-                    }
-                    FindCloseChangeNotification(change);
-                }
-                CloseHandle(theirs);
-            });
-            Some(Watcher { id, stop })
-        }
-    }
-}
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        unsafe {
-            SetEvent(self.stop);
-            CloseHandle(self.stop);
-        }
-    }
-}
-
 /// A mouse button being held.
 struct Press {
     hit: Option<Hit>,
@@ -580,7 +528,7 @@ pub struct Rename {
 }
 
 pub struct App {
-    pub hwnd: HWND,
+    pub hwnd: Handle,
     pub gfx: Rc<Gfx>,
     pub images: Images<Bitmap>,
     generation: u32,
@@ -589,7 +537,7 @@ pub struct App {
     pub size: (f32, f32),
     pub dark: bool,
     /// Which icon the taskbar shows.
-    icon: usize,
+    icon: Option<bool>,
     /// Whether Windows blurs what is behind the window.
     pub glass: bool,
 
@@ -619,14 +567,19 @@ pub struct App {
     pub tip: Option<Hit>,
     pub toast: Option<(String, bool)>,
     pub job: Option<Job>,
+    #[cfg(target_os = "linux")]
+    pub sheet: Option<crate::extras::Sheet>,
+    #[cfg(target_os = "linux")]
+    pub apps: Vec<shell::App>,
+    /// Whether `job` is a file action.
+    #[cfg(target_os = "linux")]
+    pub following: bool,
     pub drop_hit: Option<Hit>,
     pub cut: HashSet<PathBuf>,
     /// Number of files and their total size in the selection.
     pub selection_info: (usize, u64),
     typed: (String, Option<Instant>),
     side_focus: usize,
-    /// The window button being pressed.
-    frame_press: Option<Cmd>,
     ops_running: u32,
     /// Actions that can be taken back, newest last.
     undo: Vec<Undo>,
@@ -681,35 +634,40 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     Some(result)
 }
 
-fn post(hwnd: isize, event: Event) {
-    let raw = Box::into_raw(Box::new(event));
-    unsafe {
-        if PostMessageW(hwnd as HWND, WM_EVENT, 0, raw as isize) == 0 {
-            drop(Box::from_raw(raw));
-        }
-    }
+/// Hands a result to the window, from any thread.
+pub fn post(window: isize, event: Event) {
+    window::post(window as Handle, Box::new(event));
 }
 
-fn run_effect(hwnd: HWND, effect: Effect) {
+fn run_effect(hwnd: Handle, effect: Effect) {
     match effect {
         Effect::Execute { verb, file } => {
             let dir = file.parent().unwrap_or(&file).to_path_buf();
-            shell::execute(hwnd, verb, &file, "", &dir);
+            let started = shell::execute(hwnd, verb, &file, "", &dir);
+            // Windows says so by itself.
+            if cfg!(target_os = "linux") && !started {
+                let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy();
+                let text = format!("No installed app opens \u{201C}{name}\u{201D}");
+                with_app(|a| a.say(&text, true));
+            }
         }
         Effect::OpenMany(files) => {
-            if files.len() > 10 {
-                let text = to_wide(format!("Open all {} files?", files.len()));
-                let title = to_wide("Ledge");
-                let style = MB_ICONQUESTION | MB_YESNO;
-                if unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), style) } != IDYES {
-                    return;
-                }
+            #[cfg(windows)]
+            if files.len() > 10 && !window::ask(hwnd, &format!("Open all {} files?", files.len())) {
+                return;
             }
             for file in files {
                 run_effect(hwnd, Effect::Execute { verb: None, file });
             }
         }
-        Effect::Terminal(dir) => shell::open_terminal(hwnd, &dir),
+        Effect::Terminal(dir) => {
+            #[cfg(target_os = "linux")]
+            if !shell::has_terminal() {
+                with_app(|a| a.say("No terminal is installed", true));
+                return;
+            }
+            shell::open_terminal(hwnd, &dir)
+        }
         Effect::Drag(paths) => {
             com::start_drag(hwnd, &paths);
             with_app(|a| {
@@ -718,170 +676,76 @@ fn run_effect(hwnd: HWND, effect: Effect) {
                 a.redraw();
             });
         }
+        #[cfg(windows)]
         Effect::WindowsMenu(paths, at) => {
-            if !com::windows_menu(hwnd, &paths, at.x, at.y) {
+            if !com::windows_menu(hwnd, &paths, at.0, at.1) {
                 with_app(|a| a.say("Windows has no menu for this selection.", false));
             }
         }
-        Effect::Close => unsafe {
-            DestroyWindow(hwnd);
-        },
+        Effect::Close => window::destroy(hwnd),
     }
 }
 
 pub fn run() {
-    unsafe {
-        windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
-        let _ = windows::Win32::System::Ole::OleInitialize(None);
-        let instance = GetModuleHandleW(null());
-        let class = to_wide("LedgeWindow");
-        RegisterClassExW(&WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: instance,
-            hIcon: load_icon(1, SM_CXICON, SM_CYICON),
-            hIconSm: load_icon(1, SM_CXSMICON, SM_CYSMICON),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            lpszClassName: class.as_ptr(),
-            ..std::mem::zeroed()
-        });
-        let Some(gfx) = Gfx::new() else { return };
-        let settings = Settings::load();
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            to_wide("Ledge").as_ptr(),
-            // Without WS_SYSMENU, or Windows' own buttons would show through ours.
-            WS_OVERLAPPEDWINDOW & !WS_SYSMENU,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            null_mut(),
-            null_mut(),
-            instance,
-            null(),
-        );
-        if hwnd.is_null() {
-            return;
+    let settings = Settings::load();
+    let start = Start {
+        title: "Ledge",
+        size: settings.window,
+        maximized: settings.maximized,
+        min: (640.0, 460.0),
+        default: (1160.0, 740.0),
+    };
+    let Some(hwnd) = window::open(start, Hooks { input, frame, cursor, step }) else { return };
+    let Some(gfx) = Gfx::new() else { return };
+    let app = App::new(hwnd, gfx, settings);
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    com::register_drop(hwnd, DropHooks { over: drag_over, leave: drag_leave, drop: drag_drop });
+
+    folders::repair();
+    let start = std::env::args_os().nth(1);
+    let start = start.and_then(|a| model::start_folder(&a)).unwrap_or_else(shell::home);
+    with_app(|a| {
+        a.set_up();
+        a.add_tab(start);
+    });
+
+    // Once the window has settled, so starting stays quick.
+    let (raw, updates) = (hwnd as isize, with_app(|a| a.settings.updates).unwrap_or(false));
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        if let Some(result) = update::automatic(updates) {
+            post(raw, Event::Updated { result, asked: false });
         }
-        let app = App::new(hwnd, gfx, settings);
-        let maximized = app.settings.maximized;
-        APP.with(|cell| *cell.borrow_mut() = Some(app));
-        com::register_drop(hwnd, DropHooks { over: drag_over, leave: drag_leave, drop: drag_drop });
+    });
 
-        folders::repair();
-        let start = std::env::args_os().nth(1);
-        let start = start.and_then(|a| model::start_folder(&a)).unwrap_or_else(shell::home);
-        with_app(|a| {
-            a.set_up();
-            a.add_tab(start);
-        });
-        place_window(hwnd);
-        ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
-
-        // Once the window has settled, so starting stays quick.
-        let (raw, updates) = (hwnd as isize, with_app(|a| a.settings.updates).unwrap_or(false));
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
-            if let Some(result) = update::automatic(updates) {
-                post(raw, Event::Updated { result, asked: false });
-            }
-        });
-
-        message_loop(hwnd);
-        com::unregister_drop(hwnd);
-        APP.with(|cell| cell.borrow_mut().take());
-    }
+    window::run(hwnd);
+    #[cfg(target_os = "linux")]
+    shell::finish(); // leaves no half copies behind
+    com::unregister_drop(hwnd);
+    APP.with(|cell| cell.borrow_mut().take());
 }
 
-/// Restores the last position, or a comfortable default size.
-unsafe fn place_window(hwnd: HWND) {
-    let saved = with_app(|a| a.settings.window).flatten();
-    if let Some([x, y, w, h]) = saved {
-        let rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
-        // Only if that spot is still on a connected screen.
-        if w > 200 && h > 200 && !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL).is_null() {
-            SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
-            return;
-        }
-    }
-    let dpi = GetDpiForWindow(hwnd) as i32;
-    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE;
-    SetWindowPos(hwnd, null_mut(), 0, 0, 1160 * dpi / 96, 740 * dpi / 96, flags);
+// ---- what the window calls -------------------------------------------------
+
+fn input(input: Input) -> bool {
+    with_app(|a| a.handle(input)).unwrap_or(false)
 }
 
-/// Sleeps when idle; while something moves, draws once per screen refresh.
-unsafe fn message_loop(hwnd: HWND) {
-    let mut msg: MSG = std::mem::zeroed();
-    let mut drawn = Instant::now();
-    loop {
-        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-            if msg.message == WM_QUIT {
-                return;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if with_app(|a| a.step()).unwrap_or(false) {
-            let start = Instant::now();
-            UpdateWindow(hwnd);
-            // Wait for the screen. Fast screens skip refreshes: up to about 144
-            // frames a second, and no fewer than 75 when a big window is slow
-            // to draw, which leaves the processor time to rest.
-            let (least, most) = (Duration::from_micros(6500), Duration::from_micros(12500));
-            let pace = (start.elapsed() * 4).clamp(least, most);
-            loop {
-                if DwmFlush() < 0 {
-                    Sleep(15);
-                }
-                if drawn.elapsed() > pace {
-                    break;
-                }
-            }
-            drawn = Instant::now();
-
-        } else {
-            UpdateWindow(hwnd); // the last frame of an animation
-            WaitMessage();
-        }
-    }
+fn frame(x: f32, y: f32) -> Frame {
+    with_app(|a| a.frame_at((x, y))).unwrap_or(Frame::Client)
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if let Some(result) = com::menu_message(msg, wp, lp) {
-        return result;
-    }
-    match msg {
-        WM_NCCALCSIZE if wp != 0 => {
-            // Keep the resize borders but take over the title bar.
-            let rc = &mut (*(lp as *mut NCCALCSIZE_PARAMS)).rgrc[0];
-            let top = rc.top;
-            DefWindowProcW(hwnd, msg, wp, lp);
-            rc.top = top;
-            if IsZoomed(hwnd) != 0 {
-                let dpi = GetDpiForWindow(hwnd);
-                rc.top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
-                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-            }
-            return 0;
-        }
-        // Windows turns the glass flat grey in inactive windows. Keep it.
-        WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, 1, lp),
-        WM_ERASEBKGND => return 1,
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            return 0;
-        }
-        _ => {}
-    }
-    let handled = with_app(|app| app.handle(msg, wp, lp)).flatten();
-    handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+fn cursor() -> Cursor {
+    with_app(|a| match a.press.as_ref().and_then(|p| p.hit.as_ref()).or(a.hover.as_ref()) {
+        Some(Hit::Field(_)) => Cursor::Text,
+        Some(Hit::Resize(_)) => Cursor::SizeWe,
+        _ => Cursor::Arrow,
+    })
+    .unwrap_or(Cursor::Arrow)
 }
 
-fn key_down(key: u16) -> bool {
-    unsafe { GetKeyState(key as i32) < 0 }
+fn step() -> bool {
+    with_app(|a| a.step()).unwrap_or(false)
 }
 
 // ---- drag and drop hooks ---------------------------------------------------
@@ -909,7 +773,7 @@ fn drag_drop(info: &DropInfo) -> DropAction {
     // Archive tools hand over files from a temporary folder and delete them as
     // soon as the drop returns, so those have to be finished before we return.
     let temp = std::env::temp_dir();
-    if info.files.iter().any(|f| f.starts_with(&temp)) {
+    if cfg!(windows) && info.files.iter().any(|f| f.starts_with(&temp)) {
         with_app(|a| a.ops_running += 1);
         let (result, undo) = undo::perform(hwnd, op, info.files, Some(&dest), 0);
         post(hwnd as isize, Event::OpDone { result, clipboard: None, gone: HashSet::new(), undo });
@@ -920,17 +784,17 @@ fn drag_drop(info: &DropInfo) -> DropAction {
 }
 
 impl App {
-    fn new(hwnd: HWND, gfx: Gfx, settings: Settings) -> App {
+    fn new(hwnd: Handle, gfx: Gfx, settings: Settings) -> App {
         App {
             hwnd,
             generation: gfx.generation(),
             images: new_images(hwnd),
             gfx: Rc::new(gfx),
             settings,
-            scale: unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0,
+            scale: window::scale(hwnd),
             size: (0.0, 0.0),
             dark: true,
-            icon: 1,
+            icon: None,
             glass: false,
             tabs: Vec::new(),
             active: 0,
@@ -954,12 +818,17 @@ impl App {
             tip: None,
             toast: None,
             job: None,
+            #[cfg(target_os = "linux")]
+            sheet: None,
+            #[cfg(target_os = "linux")]
+            apps: Vec::new(),
+            #[cfg(target_os = "linux")]
+            following: false,
             drop_hit: None,
             cut: HashSet::new(),
             selection_info: (0, 0),
             typed: (String::new(), None),
             side_focus: 0,
-            frame_press: None,
             undo: Vec::new(),
             ops_running: 0,
             hovers: Fades::new(0.14),
@@ -991,14 +860,7 @@ impl App {
     }
 
     fn set_up(&mut self) {
-        unsafe {
-            // The whole window becomes glass; Windows blurs what is behind it.
-            let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-            DwmExtendFrameIntoClientArea(self.hwnd, &margins);
-            let acrylic: i32 = 3; // DWMSBT_TRANSIENTWINDOW
-            let attribute = DWMWA_SYSTEMBACKDROP_TYPE as u32;
-            self.glass = DwmSetWindowAttribute(self.hwnd, attribute, &acrylic as *const _ as _, 4) >= 0;
-        }
+        self.glass = window::glass(self.hwnd);
         self.apply_theme();
         self.build_side();
         self.load_drives();
@@ -1011,18 +873,12 @@ impl App {
             Theme::Light => false,
         };
         anim::set_enabled(shell::animations_on());
-        let dark = self.dark as i32;
-        unsafe {
-            DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as _, 4)
-        };
+        window::dark(self.hwnd, self.dark);
         // Light on a dark taskbar and the other way round.
-        let icon = if shell::taskbar_dark() { ICON_LIGHT } else { ICON_DARK };
-        if icon != self.icon {
-            self.icon = icon;
-            unsafe {
-                SendMessageW(self.hwnd, WM_SETICON, ICON_BIG as usize, load_icon(icon, SM_CXICON, SM_CYICON) as isize);
-                SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, load_icon(icon, SM_CXSMICON, SM_CYSMICON) as isize);
-            }
+        let light = shell::taskbar_dark();
+        if self.icon != Some(light) {
+            self.icon = Some(light);
+            window::icon(self.hwnd, light);
         }
         self.redraw();
     }
@@ -1035,9 +891,9 @@ impl App {
             self.animating = true;
             self.last_frame = Instant::now();
             // Drives animation while a menu, drag or resize runs its own loop.
-            unsafe { SetTimer(self.hwnd, TIMER_FRAME, 15, None) };
+            window::set_timer(self.hwnd, TIMER_FRAME, 15);
         }
-        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        window::redraw(self.hwnd);
     }
 
     /// Advances every animation. False once nothing is moving.
@@ -1068,13 +924,11 @@ impl App {
         moving |= self.tab().searching.is_some();
         moving |= self.tab().loading.is_some_and(|t| t.elapsed() > Duration::from_millis(150));
         moving |= self.scroll_with_band();
-        unsafe {
-            InvalidateRect(self.hwnd, null(), 0);
-            if !moving || IsIconic(self.hwnd) != 0 {
-                self.animating = false;
-                KillTimer(self.hwnd, TIMER_FRAME);
-                return false;
-            }
+        window::redraw(self.hwnd);
+        if !moving || window::is_minimized(self.hwnd) {
+            self.animating = false;
+            window::kill_timer(self.hwnd, TIMER_FRAME);
+            return false;
         }
         true
     }
@@ -1192,17 +1046,14 @@ impl App {
 
     // ---- messages ----------------------------------------------------------
 
-    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let point = || {
-            let (x, y) = (lp as i16 as f32, (lp >> 16) as i16 as f32);
-            (x / self.scale, y / self.scale)
-        };
-        match msg {
-            WM_PAINT => unsafe {
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(self.hwnd, &mut ps);
+    /// True if the input was used.
+    fn handle(&mut self, input: Input) -> bool {
+        match input {
+            Input::Paint => {
                 if !self.tabs.is_empty() {
-                    self.paint(hdc);
+                    self.paint();
+                    #[cfg(target_os = "linux")]
+                    self.place_ime();
                     if self.gfx.generation() != self.generation {
                         // The graphics driver restarted: load the pictures again.
                         self.generation = self.gfx.generation();
@@ -1210,98 +1061,60 @@ impl App {
                         self.redraw();
                     }
                 }
-                EndPaint(self.hwnd, &ps);
-            },
-            WM_SIZE => {
-                let (w, h) = ((lp & 0xFFFF) as i32, ((lp >> 16) & 0xFFFF) as i32);
-                if w > 0 && h > 0 && !self.tabs.is_empty() {
-                    self.size = (w as f32 / self.scale, h as f32 / self.scale);
-                    self.settings.maximized = wp == SIZE_MAXIMIZED as usize;
+            }
+            Input::Size { w, h, maximized } => {
+                if !self.tabs.is_empty() {
+                    self.size = (w, h);
+                    self.settings.maximized = maximized;
                     let y = self.tab().scroll.target();
                     self.scroll_to(y, true);
                     self.layout_tabs(true);
+                    self.redraw();
                 }
             }
-            WM_GETMINMAXINFO => {
-                let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
-                let s = self.scale;
-                info.ptMinTrackSize = POINT { x: (640.0 * s) as i32, y: (460.0 * s) as i32 };
+            Input::Scale(scale) => {
+                self.scale = scale;
+                self.redraw();
             }
-            WM_DPICHANGED => {
-                self.scale = (wp & 0xFFFF) as f32 / 96.0;
-                let r = unsafe { &*(lp as *const RECT) };
-                let (w, h) = (r.right - r.left, r.bottom - r.top);
-                // Arrives back as WM_SIZE through the queue-free fallback, so
-                // set the size here as well.
-                unsafe { SetWindowPos(self.hwnd, null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
-                self.measure_window();
-            }
-            WM_NCHITTEST => return self.hit_frame(lp),
-            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            Input::ThemeChanged => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.glass = window::glass(self.hwnd);
+                    self.images = new_images(self.hwnd); // the icon theme may be another
+                }
                 self.apply_theme();
-                return None;
             }
-            WM_ACTIVATE => {
-                if wp & 0xFFFF == 0 {
-                    self.menu = None;
-                    self.finish_rename(true);
-                } else {
+            Input::Focus(on) => {
+                if on {
                     self.load_drives(); // the free space may have changed
                     self.reload_side();
+                } else {
+                    self.menu = None;
+                    self.finish_rename(true);
                 }
                 self.redraw();
-                return None;
             }
-            WM_MOUSEMOVE => self.mouse_move(point()),
-            WM_MOUSELEAVE => {
+            Input::Move(x, y) => self.mouse_move((x, y)),
+            Input::Leave => {
                 if self.press.is_none() {
                     self.mouse = (-1.0, -1.0);
                     self.set_hover(None);
                 }
             }
-            WM_NCMOUSEMOVE => {
-                let hit = frame_button(wp).map(Hit::Button);
-                if hit.is_some() {
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE | TME_NONCLIENT,
-                        hwndTrack: self.hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe { TrackMouseEvent(&mut t) };
-                }
-                self.set_hover(hit);
-                return None;
-            }
-            WM_NCMOUSELEAVE => {
-                if matches!(self.hover, Some(Hit::Button(Cmd::Minimize | Cmd::Maximize | Cmd::CloseWindow))) {
-                    self.set_hover(None);
-                }
-                self.frame_press = None;
-                return None;
-            }
-            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+            Input::FrameDown => {
                 self.close_menu();
                 self.finish_rename(true);
-                self.frame_press = frame_button(wp);
-                self.frame_press?;
             }
-            WM_NCLBUTTONUP => {
-                let cmd = frame_button(wp)?;
-                if self.frame_press.take() == Some(cmd) {
-                    self.command(cmd);
-                }
-            }
-            WM_LBUTTONDOWN => self.mouse_down(point(), false),
-            WM_LBUTTONDBLCLK => self.mouse_down(point(), true),
-            WM_LBUTTONUP => self.mouse_up(point()),
-            WM_CAPTURECHANGED => {
+            Input::Down(x, y) => self.mouse_down((x, y), false),
+            Input::Double(x, y) => self.mouse_down((x, y), true),
+            Input::Up(x, y) => self.mouse_up((x, y)),
+            Input::CaptureLost => {
                 self.press = None;
                 self.band = None;
                 self.redraw();
             }
-            WM_RBUTTONDOWN => {
-                let p = point();
+            Input::RightDown(x, y) => {
+                let p = (x, y);
                 self.menu = None;
                 self.finish_rename(true);
                 if let Some(Hit::Row(row)) = self.hit(p) {
@@ -1314,8 +1127,8 @@ impl App {
                 }
                 self.redraw();
             }
-            WM_RBUTTONUP => self.context_menu(point()),
-            WM_MBUTTONUP => match self.hit(point()) {
+            Input::RightUp(x, y) => self.context_menu((x, y)),
+            Input::MiddleUp(x, y) => match self.hit((x, y)) {
                 Some(Hit::Tab(id) | Hit::TabClose(id)) => self.close_tab(id),
                 Some(Hit::Row(row)) if self.tab().entry(row).is_some_and(|e| e.is_dir()) => {
                     if let Some(p) = self.tab().path_at(row) {
@@ -1330,58 +1143,40 @@ impl App {
                 Some(Hit::Crumb(p)) => self.add_tab(p),
                 _ => {}
             },
-            WM_XBUTTONUP => {
+            Input::Back | Input::Forward => {
                 self.finish_rename(true);
-                self.command(if (wp >> 16) & 0xFFFF == 1 { Cmd::Back } else { Cmd::Forward });
-                return Some(1);
+                self.command(if matches!(input, Input::Back) { Cmd::Back } else { Cmd::Forward });
             }
-            WM_MOUSEWHEEL => self.wheel((wp >> 16) as i16 as f32 / 120.0, wp & MK_CONTROL_BIT != 0),
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
+            Input::Wheel { turns, ctrl } => self.wheel(turns, ctrl),
+            Input::Key { key, repeat } => {
                 // Holding these down must not open or close dozens of tabs.
-                let repeat = lp & (1 << 30) != 0;
-                if repeat && key_down(VK_CONTROL) && matches!(wp as u16, VK_T | VK_W | VK_N) {
-                    return Some(0);
+                if repeat && key_down(VK_CONTROL) && matches!(key, VK_T | VK_W | VK_N) {
+                    return true;
                 }
-                if !self.key(wp as u16) {
-                    return None;
-                }
+                return self.key(key);
             }
-            WM_CHAR => self.character(wp as u16),
-            WM_IME_STARTCOMPOSITION => {
-                self.place_ime();
-                return None;
-            }
-            WM_SETCURSOR if lp & 0xFFFF == HTCLIENT as isize => {
-                let shape = match self.press.as_ref().and_then(|p| p.hit.as_ref()).or(self.hover.as_ref()) {
-                    Some(Hit::Field(_)) => IDC_IBEAM,
-                    Some(Hit::Resize(_)) => IDC_SIZEWE,
-                    _ => IDC_ARROW,
-                };
-                unsafe { SetCursor(LoadCursorW(null_mut(), shape)) };
-                return Some(1);
-            }
-            WM_TIMER => self.timer(wp),
-            WM_FOLDER_CHANGED => {
-                let tab = self.tabs.iter().find(|t| t.watcher.as_ref().is_some_and(|w| w.id == wp));
+            Input::Char(unit) => self.character(unit),
+            Input::Ime => self.place_ime(),
+            Input::Timer(id) => self.timer(id),
+            Input::FolderChanged(id) => {
+                let tab = self.tabs.iter().find(|t| t.watcher.as_ref().is_some_and(|w| w.0 == id));
                 if let Some(id) = tab.map(|t| t.id) {
                     self.refresh_soon(id, 150);
                 }
             }
-            WM_IMAGES => {
+            Input::Images => {
                 let gfx = self.gfx.clone();
                 if self.images.receive(|p| gfx.bitmap(p.w, p.h, &p.data)) {
                     self.redraw();
                 }
             }
-            WM_EVENT => {
-                let event = *unsafe { Box::from_raw(lp as *mut Event) };
-                self.event(event);
+            Input::Event(event) => {
+                if let Ok(event) = event.downcast::<Event>() {
+                    self.event(*event);
+                }
             }
-            WM_DEVICECHANGE => {
-                self.load_drives();
-                return Some(1);
-            }
-            WM_CLOSE => {
+            Input::Drives => self.load_drives(),
+            Input::Close => {
                 if self.ops_running > 0 {
                     self.say("Files are still being copied, moved, deleted or zipped. Let that finish or cancel it first.", true);
                 } else {
@@ -1389,71 +1184,32 @@ impl App {
                     self.effects.push(Effect::Close);
                 }
             }
-            WM_ENDSESSION if wp != 0 => self.save_window(),
-            _ => return None,
+            Input::End => self.save_window(),
         }
-        Some(0)
-    }
-
-    fn measure_window(&mut self) {
-        unsafe {
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(self.hwnd, &mut rc);
-            if rc.right > 0 && rc.bottom > 0 {
-                self.size = (rc.right as f32 / self.scale, rc.bottom as f32 / self.scale);
-            }
-        }
-        self.layout_tabs(true);
-        self.redraw();
+        true
     }
 
     fn save_window(&mut self) {
-        unsafe {
-            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
-            p.length = size_of::<WINDOWPLACEMENT>() as u32;
-            if GetWindowPlacement(self.hwnd, &mut p) != 0 {
-                let r = p.rcNormalPosition;
-                self.settings.window = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
-                self.settings.maximized = IsZoomed(self.hwnd) != 0
-                    || (IsIconic(self.hwnd) != 0 && p.flags & WPF_RESTORETOMAXIMIZED != 0);
-            }
+        if let Some((place, maximized)) = window::placement(self.hwnd) {
+            self.settings.window = Some(place);
+            self.settings.maximized = maximized;
         }
         self.settings.save();
     }
 
-    /// Dragging and resizing by the parts of the title bar that are empty.
-    fn hit_frame(&mut self, lp: LPARAM) -> Option<LRESULT> {
-        let outside = unsafe { DefWindowProcW(self.hwnd, WM_NCHITTEST, 0, lp) };
-        if outside != HTCLIENT as isize {
-            return Some(outside);
-        }
-        let p = self.from_screen(lp as i16 as i32, (lp >> 16) as i16 as i32);
-        // Saying which button this is gives Windows 11 its snap layouts menu.
+    /// Dragging the window by the parts of the title bar that are empty.
+    fn frame_at(&self, p: (f32, f32)) -> Frame {
         match self.hit(p) {
-            Some(Hit::Button(Cmd::Minimize)) => return Some(HTMINBUTTON as isize),
-            Some(Hit::Button(Cmd::Maximize)) => return Some(HTMAXBUTTON as isize),
-            Some(Hit::Button(Cmd::CloseWindow)) => return Some(HTCLOSE as isize),
-            _ => {}
+            // Windows gives its own meaning to these; elsewhere they are plain buttons.
+            #[cfg(windows)]
+            Some(Hit::Button(Cmd::Minimize)) => Frame::Minimize,
+            #[cfg(windows)]
+            Some(Hit::Button(Cmd::Maximize)) => Frame::Maximize,
+            #[cfg(windows)]
+            Some(Hit::Button(Cmd::CloseWindow)) => Frame::Close,
+            None if p.1 < TITLE && self.menu.is_none() => Frame::Caption,
+            _ => Frame::Client,
         }
-        if p.1 < 5.0 && unsafe { IsZoomed(self.hwnd) } == 0 {
-            return Some(HTTOP as isize);
-        }
-        if p.1 < TITLE && self.menu.is_none() && self.hit(p).is_none() {
-            return Some(HTCAPTION as isize);
-        }
-        Some(HTCLIENT as isize)
-    }
-
-    fn from_screen(&self, x: i32, y: i32) -> (f32, f32) {
-        let mut p = POINT { x, y };
-        unsafe { ScreenToClient(self.hwnd, &mut p) };
-        (p.x as f32 / self.scale, p.y as f32 / self.scale)
-    }
-
-    fn to_screen(&self, p: (f32, f32)) -> POINT {
-        let mut p = POINT { x: (p.0 * self.scale) as i32, y: (p.1 * self.scale) as i32 };
-        unsafe { ClientToScreen(self.hwnd, &mut p) };
-        p
     }
 
     fn timer(&mut self, id: usize) {
@@ -1467,21 +1223,23 @@ impl App {
             TIMER_CARET => {
                 if matches!(self.focus, Focus::Field(_)) {
                     self.caret_on = !self.caret_on;
-                    unsafe { InvalidateRect(self.hwnd, null(), 0) };
+                    window::redraw(self.hwnd);
                 } else {
-                    unsafe { KillTimer(self.hwnd, id) };
+                    window::kill_timer(self.hwnd, id);
                 }
             }
             TIMER_TIP => {
-                unsafe { KillTimer(self.hwnd, id) };
+                window::kill_timer(self.hwnd, id);
                 if self.press.is_none() && self.menu.is_none() {
                     self.tip = self.hover.clone();
                     self.shows.set("tip", true);
                     self.redraw();
                 }
             }
+            #[cfg(target_os = "linux")]
+            TIMER_OP => self.follow_tick(),
             TIMER_VISIT => {
-                unsafe { KillTimer(self.hwnd, id) };
+                window::kill_timer(self.hwnd, id);
                 let path = self.tab().path.clone();
                 // Not This PC or a whole drive.
                 if self.settings.quick && path.parent().is_some() {
@@ -1489,12 +1247,12 @@ impl App {
                 }
             }
             TIMER_TOAST => {
-                unsafe { KillTimer(self.hwnd, id) };
+                window::kill_timer(self.hwnd, id);
                 self.shows.set("toast", false);
                 self.redraw();
             }
             _ => {
-                unsafe { KillTimer(self.hwnd, id) };
+                window::kill_timer(self.hwnd, id);
                 let tab = (id - TIMER_REFRESH) as u64;
                 let Some(at) = self.tabs.iter().position(|t| t.id == tab) else {
                     return self.redraw(); // a folder is taking a while: show it
@@ -1510,14 +1268,14 @@ impl App {
     }
 
     fn refresh_soon(&self, tab: u64, ms: u32) {
-        unsafe { SetTimer(self.hwnd, TIMER_REFRESH + tab as usize, ms, None) };
+        window::set_timer(self.hwnd, TIMER_REFRESH + tab as usize, ms);
     }
 
     /// A short message at the bottom of the window.
     pub fn say(&mut self, text: &str, problem: bool) {
         self.toast = Some((text.to_string(), problem));
         self.shows.set("toast", true);
-        unsafe { SetTimer(self.hwnd, TIMER_TOAST, if problem || text.len() > 45 { 5000 } else { 2200 }, None) };
+        window::set_timer(self.hwnd, TIMER_TOAST, if problem || text.len() > 45 { 5000 } else { 2200 });
         self.redraw();
     }
 
@@ -1539,22 +1297,13 @@ impl App {
         }
         self.hover = hit;
         self.shows.set("tip", false);
-        unsafe { SetTimer(self.hwnd, TIMER_TIP, 550, None) };
+        window::set_timer(self.hwnd, TIMER_TIP, 550);
         self.redraw();
     }
 
     fn mouse_move(&mut self, p: (f32, f32)) {
         if p == self.mouse {
             return;
-        }
-        if self.mouse.0 < 0.0 {
-            let mut t = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            unsafe { TrackMouseEvent(&mut t) };
         }
         self.mouse = p;
         let Some(press) = &self.press else {
@@ -1566,7 +1315,7 @@ impl App {
             Some(Hit::Row(_)) if moved => {
                 let paths = self.selected_paths();
                 self.press = None;
-                unsafe { ReleaseCapture() };
+                window::release(self.hwnd);
                 if !paths.is_empty() && !self.tab().is_pc() {
                     self.effects.push(Effect::Drag(paths));
                 }
@@ -1603,7 +1352,7 @@ impl App {
     fn mouse_down(&mut self, p: (f32, f32), double: bool) {
         self.mouse = p;
         self.shows.set("tip", false);
-        unsafe { KillTimer(self.hwnd, TIMER_TIP) };
+        window::kill_timer(self.hwnd, TIMER_TIP);
         let hit = self.hit(p);
         if self.menu.is_some() && !matches!(hit, Some(Hit::Menu(_) | Hit::Shield)) {
             // A click outside only closes the menu.
@@ -1673,13 +1422,13 @@ impl App {
             self.set_focus(Focus::List);
         }
         self.press = Some(press);
-        unsafe { SetCapture(self.hwnd) };
+        window::capture(self.hwnd);
         self.redraw();
     }
 
     fn mouse_up(&mut self, p: (f32, f32)) {
         let Some(press) = self.press.take() else { return };
-        unsafe { ReleaseCapture() };
+        window::release(self.hwnd);
         if let Some(h) = &press.hit {
             self.presses.set(h.clone(), false);
         }
@@ -1884,7 +1633,7 @@ impl App {
                 self.fields[ADDRESS].select_all();
             }
             self.caret_on = true;
-            unsafe { SetTimer(self.hwnd, TIMER_CARET, 530, None) };
+            window::set_timer(self.hwnd, TIMER_CARET, 530);
         }
         self.focus = focus;
         self.shows.set("address", focus == Focus::Field(ADDRESS));
@@ -1909,23 +1658,23 @@ impl App {
     }
 
     fn place_ime(&self) {
-        let Focus::Field(i) = self.focus else { return };
+        let Focus::Field(i) = self.focus else {
+            #[cfg(target_os = "linux")]
+            window::place_ime(self.hwnd, 0.0, 0.0, 0.0); // nothing to type into
+            return;
+        };
         let r = self.field_rects[i];
         let caret = self.gfx.measure(&self.fields[i].prefix(self.fields[i].caret()), crate::gfx::Font::Body);
-        let at = POINT {
-            x: ((r.x + caret - self.field_scroll[i]) * self.scale) as i32,
-            y: (r.y * self.scale) as i32,
-        };
-        unsafe {
-            let ime = ImmGetContext(self.hwnd);
-            let form = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: at, rcArea: std::mem::zeroed() };
-            ImmSetCompositionWindow(ime, &form);
-            ImmReleaseContext(self.hwnd, ime);
-        }
+        let x = r.x + caret - self.field_scroll[i];
+        window::place_ime(self.hwnd, x, r.y, r.h);
     }
 
     fn character(&mut self, unit: u16) {
         if key_down(VK_CONTROL) && !key_down(VK_MENU) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.sheet.is_some() {
             return;
         }
         if self.menu.is_some() {
@@ -1978,6 +1727,10 @@ impl App {
     /// True if the key was used.
     fn key(&mut self, key: u16) -> bool {
         let (ctrl, shift, alt) = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
+        #[cfg(target_os = "linux")]
+        if self.sheet_key(key) {
+            return true;
+        }
         if self.menu.is_some() {
             return self.menu_key(key);
         }
@@ -2209,7 +1962,7 @@ impl App {
         match i {
             ADDRESS => {
                 let text = shell::expand_environment(&self.fields[ADDRESS].text());
-                let target = if text.trim().eq_ignore_ascii_case("this pc") {
+                let target = if text.trim().eq_ignore_ascii_case(PC) {
                     Some(PathBuf::new())
                 } else {
                     model::resolve_input(&text, &self.tab().path)
@@ -2245,7 +1998,7 @@ impl App {
 
     // ---- menus -------------------------------------------------------------
 
-    fn open_menu(&mut self, items: Vec<MenuItem>, at: (f32, f32), target: Option<PathBuf>) {
+    pub fn open_menu(&mut self, items: Vec<MenuItem>, at: (f32, f32), target: Option<PathBuf>) {
         let height: f32 = items.iter().map(|i| if matches!(i, MenuItem::Line) { 9.0 } else { 32.0 }).sum();
         let (w, h) = (268.0, height + 12.0);
         let x = at.0.min(self.size.0 - w - 8.0).max(8.0);
@@ -2256,7 +2009,7 @@ impl App {
         self.redraw();
     }
 
-    fn close_menu(&mut self) {
+    pub fn close_menu(&mut self) {
         self.menu = None;
         self.redraw();
     }
@@ -2308,6 +2061,11 @@ impl App {
             (Cmd::Reveal, Some(path)) => self.navigate(path),
             (Cmd::OpenFile, Some(file)) => self.effects.push(Effect::Execute { verb: None, file }),
             (Cmd::Forget, Some(path)) => self.ask_quick(move || quick::forget(&path)),
+            #[cfg(target_os = "linux")]
+            (Cmd::App(i), Some(path)) => self.open_in(i, path),
+            #[cfg(target_os = "linux")]
+            (Cmd::Properties, Some(path)) => self.ask_details(path),
+            #[cfg(windows)]
             (Cmd::Properties, Some(file)) => {
                 self.effects.push(Effect::Execute { verb: Some("properties"), file })
             }
@@ -2414,6 +2172,7 @@ impl App {
             }
             items.push(MenuItem::Line);
             items.push(item("\u{E946}", "Properties", "Alt+Enter", Cmd::Properties));
+            #[cfg(windows)]
             items.push(item("\u{E712}", "Show Windows menu", "", Cmd::WindowsMenu));
         } else if pc {
             items.push(item("\u{E72C}", "Refresh", "F5", Cmd::Refresh));
@@ -2432,6 +2191,7 @@ impl App {
             items.push(item("\u{E71B}", "Copy path", "Ctrl+Shift+C", Cmd::CopyPath));
             items.push(MenuItem::Line);
             items.push(item("\u{E946}", "Properties", "Alt+Enter", Cmd::Properties));
+            #[cfg(windows)]
             items.push(item("\u{E712}", "Show Windows menu", "", Cmd::WindowsMenu));
         }
         self.open_menu(items, p, None);
@@ -2462,7 +2222,9 @@ impl App {
         items.push(item("\u{E8A9}", &format!("Tab limit: {limit}\u{2026}"), "", Cmd::LimitMenu));
         items.push(MenuItem::Line);
         items.push(checked(item("", "Open folders with Ledge", "", Cmd::Folders), folders::current().is_some()));
+        #[cfg(windows)]
         items.push(checked(item("", "Update automatically", "", Cmd::AutoUpdate), s.updates));
+        #[cfg(windows)]
         items.push(item("", "Check for updates", "", Cmd::CheckUpdates));
         self.open_menu(items, self.below(Cmd::MoreMenu), None);
     }
@@ -2636,6 +2398,23 @@ impl App {
                     self.add_tab(dir);
                 }
             }
+            #[cfg(target_os = "linux")]
+            Cmd::OpenWith => {
+                if let Some(path) = self.selected_paths().into_iter().next() {
+                    self.open_with(path);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::Properties => {
+                match self.selected_paths().into_iter().next() {
+                    Some(path) => self.ask_details(path),
+                    None if !pc => self.ask_details(here),
+                    None => {}
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::Yes | Cmd::No => self.answer(cmd == Cmd::Yes),
+            #[cfg(windows)]
             Cmd::OpenWith | Cmd::Properties => {
                 let verb = Some(if cmd == Cmd::OpenWith { "openas" } else { "properties" });
                 match self.selected_paths().into_iter().next() {
@@ -2677,7 +2456,7 @@ impl App {
                 let mut text = std::ffi::OsString::new();
                 for (i, p) in paths.iter().enumerate() {
                     if i > 0 {
-                        text.push("\r\n");
+                        text.push(if cfg!(windows) { "\r\n" } else { "\n" });
                     }
                     text.push(p);
                 }
@@ -2694,6 +2473,9 @@ impl App {
                 }
             }
             Cmd::Delete if !pc => self.start_op(FileOp::Recycle, self.selected_paths(), None, false),
+            #[cfg(target_os = "linux")]
+            Cmd::DeleteForever if !pc => self.ask_delete(self.selected_paths()),
+            #[cfg(windows)]
             Cmd::DeleteForever if !pc => {
                 self.start_op(FileOp::Delete, self.selected_paths(), None, false)
             }
@@ -2725,12 +2507,13 @@ impl App {
                 }
             }
             Cmd::Terminal if !pc => self.effects.push(Effect::Terminal(here)),
+            #[cfg(windows)]
             Cmd::WindowsMenu => {
                 let mut paths = self.selected_paths();
                 if paths.is_empty() {
                     paths.push(here);
                 }
-                let at = self.to_screen(self.mouse);
+                let at = window::to_screen(self.hwnd, self.mouse);
                 self.effects.push(Effect::WindowsMenu(paths, at));
             }
             Cmd::Compress | Cmd::Extract if !pc => self.start_zip(cmd == Cmd::Extract),
@@ -2743,16 +2526,21 @@ impl App {
             Cmd::Folders => {
                 if folders::current().is_some() {
                     folders::turn_off();
-                    self.say("Windows opens folders the way it did before", false);
+                    self.say(if cfg!(windows) { "Windows opens folders the way it did before" } else { "Folders open the way they did before" }, false);
                 } else if folders::turn_on() {
-                    let installed = std::env::current_exe().is_ok_and(|e| e.with_file_name("unins000.exe").exists());
-                    self.say(if installed {
-                        "Windows now opens folders with Ledge"
-                    } else {
-                        "Windows now opens folders with Ledge. Turn this off before you delete the app."
-                    }, false);
+                    #[cfg(target_os = "linux")]
+                    self.say("Folders now open with Ledge", false);
+                    #[cfg(windows)]
+                    {
+                        let installed = std::env::current_exe().is_ok_and(|e| e.with_file_name("unins000.exe").exists());
+                        self.say(if installed {
+                            "Windows now opens folders with Ledge"
+                        } else {
+                            "Windows now opens folders with Ledge. Turn this off before you delete the app."
+                        }, false);
+                    }
                 } else {
-                    self.say("Windows didn't allow that change.", true);
+                    self.say(if cfg!(windows) { "Windows didn't allow that change." } else { "Couldn't change which app opens folders." }, true);
                 }
             }
             Cmd::SortMenu | Cmd::GroupMenu | Cmd::ColumnMenu | Cmd::ThemeMenu | Cmd::LimitMenu => self.choice_menu(cmd),
@@ -2834,15 +2622,9 @@ impl App {
                 let hwnd = self.hwnd as isize;
                 std::thread::spawn(move || post(hwnd, Event::Updated { result: update::check_now(), asked: true }));
             }
-            Cmd::Minimize | Cmd::Maximize | Cmd::CloseWindow => {
-                let action = match cmd {
-                    Cmd::Minimize => SC_MINIMIZE,
-                    Cmd::CloseWindow => SC_CLOSE,
-                    _ if self.settings.maximized => SC_RESTORE,
-                    _ => SC_MAXIMIZE,
-                };
-                unsafe { PostMessageW(self.hwnd, WM_SYSCOMMAND, action as usize, 0) };
-            }
+            Cmd::Minimize => window::minimize(self.hwnd),
+            Cmd::Maximize => window::toggle_maximize(self.hwnd),
+            Cmd::CloseWindow => window::close(self.hwnd),
             Cmd::ClearSearch => {
                 let results = self.tab().results;
                 self.set_filter("");
@@ -2861,6 +2643,7 @@ impl App {
             if e.is_dir() {
                 return self.navigate(path);
             }
+            #[cfg(windows)]
             if e.extension() == "lnk" {
                 if let Some(folder) = com::shortcut_folder(&path) {
                     return self.navigate(folder);
@@ -2873,6 +2656,15 @@ impl App {
             .filter(|&r| self.tab().entry(r).is_some_and(|e| !e.is_dir()))
             .filter_map(|r| self.tab().path_at(r))
             .collect();
+        #[cfg(target_os = "linux")]
+        if files.len() > 10 {
+            return self.ask_open(files);
+        }
+        self.effects.push(Effect::OpenMany(files));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn open_files(&mut self, files: Vec<PathBuf>) {
         self.effects.push(Effect::OpenMany(files));
     }
 
@@ -2892,9 +2684,7 @@ impl App {
         self.ops_running += 1;
         let hwnd = self.hwnd as isize;
         std::thread::spawn(move || {
-            unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
-            let (result, left) = undo::run(hwnd as HWND, undo, 0);
-            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+            let (result, left) = shell::on_thread(|| undo::run(hwnd as Handle, undo, 0));
             post(hwnd, Event::Undone { result, left });
         });
     }
@@ -2905,17 +2695,17 @@ impl App {
         enabled(item("\u{E7A7}", &label, "Ctrl+Z", Cmd::Undo), last.is_some())
     }
 
-    fn start_op(&mut self, op: FileOp, paths: Vec<PathBuf>, dest: Option<PathBuf>, clear: bool) {
+    pub fn start_op(&mut self, op: FileOp, paths: Vec<PathBuf>, dest: Option<PathBuf>, clear: bool) {
         if paths.is_empty() {
             return;
         }
         self.ops_running += 1;
+        #[cfg(target_os = "linux")]
+        self.follow_op(op, paths.len());
         let hwnd = self.hwnd as isize;
         let clipboard = clear.then(shell::clipboard_state);
         std::thread::spawn(move || {
-            unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
-            let (result, undo) = undo::perform(hwnd as HWND, op, &paths, dest.as_deref(), 0);
-            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+            let (result, undo) = shell::on_thread(|| undo::perform(hwnd as Handle, op, &paths, dest.as_deref(), 0));
             let clipboard = clipboard.filter(|_| result == Ok(true));
             let gone = paths.into_iter().filter(|p| is_gone(p)).collect();
             post(hwnd, Event::OpDone { result, clipboard, gone, undo });
@@ -2977,7 +2767,7 @@ impl App {
 
     /// Where a drop would go and what it would do; also sets the highlight.
     fn drop_target(&mut self, info: &DropInfo) -> Option<(PathBuf, DropAction)> {
-        let p = self.from_screen(info.x, info.y);
+        let p = window::from_screen(self.hwnd, info.x, info.y);
         // Scroll when hovering near the edge of the list.
         let v = self.geometry().view;
         if v.contains(p.0, p.1) {
@@ -3007,9 +2797,12 @@ impl App {
             Some(Hit::Blank | Hit::Group(_)) => (self.tab().path.clone(), Some(Hit::Blank)),
             _ => (PathBuf::new(), None),
         };
-        let same_drive = |a: &Path, b: &Path| a.components().next() == b.components().next();
+        #[cfg(windows)]
+        let same_drive = info.files.iter().all(|f| f.components().next() == dest.components().next());
+        #[cfg(target_os = "linux")]
+        let same_drive = com::same_disk(info.files, &dest);
         // Explorer asks after a drag with the right button; copying is always safe.
-        let copy = info.ctrl || info.right_button || (!info.shift && !info.files.iter().all(|f| same_drive(f, &dest)));
+        let copy = info.ctrl || info.right_button || (!info.shift && !same_drive);
         let nothing = dest.as_os_str().is_empty()
             || info.files.is_empty()
             || info.alt // would make a shortcut in Explorer
@@ -3051,9 +2844,12 @@ impl App {
             self.focus = Focus::List;
         }
         self.redraw();
-        // Windows drops trailing dots and spaces, so do it visibly here.
         let typed = self.fields[RENAME].text();
+        // Windows drops trailing dots and spaces, so do it visibly here.
+        #[cfg(windows)]
         let typed = typed.trim_start().trim_end_matches([' ', '.']);
+        #[cfg(target_os = "linux")]
+        let typed = typed.as_str();
         let shown = model::display_name(&r.old, r.is_dir, r.known, self.settings.show_extensions);
         if !keep || typed.is_empty() || typed == shown {
             return;
@@ -3122,7 +2918,7 @@ impl App {
 
     fn close_tab(&mut self, id: u64) {
         if self.tabs.len() == 1 {
-            unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+            window::close(self.hwnd);
             return;
         }
         let Some(at) = self.tabs.iter().position(|t| t.id == id) else { return };
@@ -3256,7 +3052,7 @@ impl App {
             post(hwnd, Event::Loaded { tab: id, generation, nav, path, select, result, free, sort });
         });
         // Wakes the loading line if this takes a while.
-        unsafe { SetTimer(self.hwnd, TIMER_REFRESH, 200, None) };
+        window::set_timer(self.hwnd, TIMER_REFRESH, 200);
         self.redraw();
     }
 
@@ -3338,6 +3134,8 @@ impl App {
             }
             Event::OpDone { result, clipboard, gone, undo } => {
                 self.ops_running = self.ops_running.saturating_sub(1);
+                #[cfg(target_os = "linux")]
+                self.follow_done();
                 // Something newer may have been copied in the meantime.
                 if clipboard == Some(shell::clipboard_state()) {
                     shell::clipboard_clear(self.hwnd);
@@ -3360,7 +3158,11 @@ impl App {
                 if let Err(text) = result {
                     self.say(&text, true);
                 } else if binned {
-                    self.say("Moved to the Recycle Bin. Press Ctrl+Z to undo.", false);
+                    self.say(if cfg!(windows) {
+                        "Moved to the Recycle Bin. Press Ctrl+Z to undo."
+                    } else {
+                        "Moved to the trash. Press Ctrl+Z to undo."
+                    }, false);
                 }
                 self.load_drives();
             }
@@ -3370,6 +3172,8 @@ impl App {
                     self.redraw();
                 }
             }
+            #[cfg(target_os = "linux")]
+            Event::Details(name, lines) => self.show_details(name, lines),
             Event::Zipped { extract, result } => self.zipped(extract, result),
             Event::Drives(drives) => {
                 self.drives = drives;
@@ -3475,7 +3279,7 @@ impl App {
         // Keep watching across a refresh, so changes made meanwhile aren't missed.
         if (!same || tab.watcher.is_none()) && !tab.is_pc() {
             self.next_id += 1;
-            tab.watcher = Watcher::start(self.hwnd, &tab.path, self.next_id as usize);
+            tab.watcher = window::watch(self.hwnd, &tab.path, self.next_id as usize).map(|w| (self.next_id as usize, w));
         } else if tab.is_pc() {
             tab.watcher = None;
         }
@@ -3497,7 +3301,7 @@ impl App {
             self.menu = self.menu.take().filter(|_| same).map(|m| Menu { items, ..m });
         }
         if at == self.active && !same {
-            unsafe { SetTimer(self.hwnd, TIMER_VISIT, 3000, None) };
+            window::set_timer(self.hwnd, TIMER_VISIT, 3000);
         }
 
         // Not in a collapsed group, please.
@@ -3601,8 +3405,7 @@ impl App {
     }
 
     fn folder_shown(&mut self) {
-        let title = to_wide(format!("{} - Ledge", self.tab().title()));
-        unsafe { SetWindowTextW(self.hwnd, title.as_ptr()) };
+        window::title(self.hwnd, &format!("{} - Ledge", self.tab().title()));
         self.build_side();
         self.place_pill();
         self.shows.set("preview", self.settings.preview);
@@ -3888,7 +3691,7 @@ impl App {
             let label = model::display_name(&full, false, kind.known, s.show_extensions);
             add(label.into(), p.clone(), "\u{E7C3}", SideKind::File, None, title.take());
         }
-        add("This PC".into(), PathBuf::new(), "\u{E977}", SideKind::Place, None, Some(""));
+        add(PC.into(), PathBuf::new(), "\u{E977}", SideKind::Place, None, Some(""));
         for d in &self.drives {
             let info = d.drive.as_ref();
             let space = info.filter(|i| i.total > 0).map(|i| (i.total, i.free));
@@ -4033,47 +3836,23 @@ const GROUPS: [(GroupBy, &str); 5] = [
     (GroupBy::Name, "Name"),
 ];
 const THEMES: [(Theme, &str); 3] =
-    [(Theme::Auto, "Match Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")];
+    [(Theme::Auto, if cfg!(windows) { "Match Windows" } else { "Match system" }), (Theme::Light, "Light"), (Theme::Dark, "Dark")];
 
-const MK_CONTROL_BIT: usize = 8;
-
-/// Numbers from build.rs; 1 is the program's own icon.
-const ICON_DARK: usize = 2;
-const ICON_LIGHT: usize = 3;
-
-fn load_icon(id: usize, w: SYSTEM_METRICS_INDEX, h: SYSTEM_METRICS_INDEX) -> HICON {
-    unsafe {
-        let instance = GetModuleHandleW(null());
-        LoadImageW(instance, id as _, IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), LR_SHARED)
-    }
-}
-
-fn new_images(hwnd: HWND) -> Images<Bitmap> {
+fn new_images(hwnd: Handle) -> Images<Bitmap> {
     let raw = hwnd as isize;
-    Images::new(move || unsafe {
-        PostMessageW(raw as HWND, WM_IMAGES, 0, 0);
-    })
+    Images::new(move || window::wake_images(raw as Handle))
 }
 
 /// Windows ignores case, and so may a typed address.
 fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    a == b || cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 fn is_gone(path: &Path) -> bool {
     path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn frame_button(hit_code: usize) -> Option<Cmd> {
-    match hit_code as u32 {
-        HTMINBUTTON => Some(Cmd::Minimize),
-        HTMAXBUTTON => Some(Cmd::Maximize),
-        HTCLOSE => Some(Cmd::CloseWindow),
-        _ => None,
-    }
-}
-
-fn item(glyph: &'static str, label: &str, keys: &'static str, cmd: Cmd) -> MenuItem {
+pub fn item(glyph: &'static str, label: &str, keys: &'static str, cmd: Cmd) -> MenuItem {
     MenuItem::Item { glyph, label: label.into(), keys, cmd, on: true, checked: false }
 }
 

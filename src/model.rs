@@ -3,9 +3,10 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
-use std::fs::{DirEntry, Metadata};
 use std::io;
+#[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -14,19 +15,44 @@ use std::time::{Duration, Instant};
 
 use crate::songs::Song;
 
+#[cfg(target_os = "linux")]
+#[path = "linux/clock.rs"]
+pub mod clock;
+
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::{
     GetDateFormatEx, GetTimeFormatEx, LCMapStringEx, DATE_SHORTDATE, LCMAP_SORTKEY,
     NORM_IGNORECASE, SORT_DIGITSASNUMBERS, TIME_NOSECONDS,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
-/// Nul-terminated UTF-16, exactly as the file system reports it.
+/// The same bits as on Windows.
+#[cfg(target_os = "linux")]
+mod attributes {
+    pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
+    pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+}
+#[cfg(target_os = "linux")]
+use attributes::*;
+
+const SEPARATOR: u16 = std::path::MAIN_SEPARATOR as u16;
+
+/// Nul-terminated UTF-16, exactly as the file system reports it. See `units`
+/// for names on Linux.
 pub type Name = Arc<[u16]>;
 
 pub struct Drive {
@@ -51,14 +77,14 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// `name` may be a relative path such as `sub\a.txt`.
+    /// `name` may be a relative path such as `sub\a.txt` (`sub/a.txt` on Linux).
     pub fn new(name: &OsStr, size: u64, modified: u64, attributes: u32) -> Self {
         let wide: Name = to_wide(name).into();
         let end = wide.len() - 1;
-        // A trailing backslash belongs to the name: "C:\".
+        // A separator at the end belongs to the name: "C:\", "/".
         let start = wide[..end.saturating_sub(1)]
             .iter()
-            .rposition(|&c| c == b'\\' as u16)
+            .rposition(|&c| c == SEPARATOR)
             .map_or(0, |i| i + 1);
         let sort_key = sort_key(&wide[start..end]);
         Entry { wide, start, sort_key, size, modified, attributes, drive: None, song: None }
@@ -86,7 +112,7 @@ impl Entry {
     }
     /// The full name, including the relative folder in search results.
     pub fn name(&self) -> OsString {
-        OsString::from_wide(&self.wide[..self.wide.len() - 1])
+        os(&self.wide[..self.wide.len() - 1])
     }
     pub fn last(&self) -> &[u16] {
         &self.wide[self.start..self.wide.len() - 1]
@@ -161,7 +187,9 @@ impl SortKey {
 
 /// Lists a folder until `each` returns false. Cloud placeholders carry the
 /// same attribute as links, so it is cleared for everything but real links.
-fn list(path: &Path, mut each: impl FnMut(&DirEntry, &Metadata, u32) -> bool) -> io::Result<()> {
+/// `each` gets the name, size, time and attributes.
+#[cfg(windows)]
+fn list(path: &Path, mut each: impl FnMut(&OsStr, u64, u64, u32) -> bool) -> io::Result<()> {
     for item in std::fs::read_dir(path)? {
         let Ok(item) = item else { continue };
         // On Windows this comes from the directory listing; no extra disk access.
@@ -170,7 +198,47 @@ fn list(path: &Path, mut each: impl FnMut(&DirEntry, &Metadata, u32) -> bool) ->
         if !meta.file_type().is_symlink() {
             attributes &= !FILE_ATTRIBUTE_REPARSE_POINT;
         }
-        if !each(&item, &meta, attributes) {
+        if !each(&item.file_name(), meta.file_size(), meta.last_write_time(), attributes) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Lists a folder until `each` returns false. Links count as what they lead to,
+/// with the link bit set. `each` gets the name, size, time and attributes.
+#[cfg(target_os = "linux")]
+fn list(path: &Path, mut each: impl FnMut(&OsStr, u64, u64, u32) -> bool) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    for item in std::fs::read_dir(path)? {
+        let Ok(item) = item else { continue };
+        let name = item.file_name();
+        let mut attributes = if name.as_bytes().starts_with(b".") { FILE_ATTRIBUTE_HIDDEN } else { 0 };
+        let mut meta = item.metadata().ok();
+        if meta.as_ref().is_some_and(|m| m.is_symlink()) {
+            attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+            // A link that leads nowhere is shown as itself.
+            meta = std::fs::metadata(item.path()).ok().or(meta);
+        }
+        let (mut size, mut modified) = (0, 0);
+        match &meta {
+            Some(m) => {
+                if m.is_dir() {
+                    attributes |= FILE_ATTRIBUTE_DIRECTORY;
+                } else {
+                    size = m.len();
+                }
+                if m.mode() & 0o222 == 0 {
+                    attributes |= FILE_ATTRIBUTE_READONLY;
+                }
+                modified = clock::from_unix(m.mtime(), m.mtime_nsec());
+            }
+            // Some folders let us see names but nothing else.
+            None if item.file_type().is_ok_and(|t| t.is_dir()) => attributes |= FILE_ATTRIBUTE_DIRECTORY,
+            None => {}
+        }
+        if !each(&name, size, modified, attributes) {
             break;
         }
     }
@@ -179,13 +247,8 @@ fn list(path: &Path, mut each: impl FnMut(&DirEntry, &Metadata, u32) -> bool) ->
 
 pub fn read_folder(path: &Path) -> io::Result<Vec<Entry>> {
     let mut out = Vec::new();
-    list(path, |item, meta, attributes| {
-        out.push(Entry::new(
-            &item.file_name(),
-            meta.file_size(),
-            meta.last_write_time(),
-            attributes,
-        ));
+    list(path, |name, size, modified, attributes| {
+        out.push(Entry::new(name, size, modified, attributes));
         true
     })?;
     Ok(out)
@@ -210,30 +273,29 @@ pub fn search(
     let mut total = 0;
     let mut sent = Instant::now();
     let mut queue = VecDeque::from([OsString::new()]);
+    // Folders such as /proc hold no files, only ever changing numbers.
+    #[cfg(target_os = "linux")]
+    let unreal = crate::shell::unreal_places();
     while let Some(folder) = queue.pop_front() {
         // Folders that can't be read are skipped.
-        let _ = list(&root.join(&folder), |item, meta, attributes| {
+        let _ = list(&root.join(&folder), |last, size, modified, attributes| {
             if cancel.load(Relaxed) {
                 return false;
             }
             if hidden || attributes & FILE_ATTRIBUTE_HIDDEN == 0 {
-                let last = item.file_name();
-                let hit = filter.matches(&last.encode_wide().collect::<Vec<_>>());
+                let hit = filter.matches(&units(last));
                 let descend = attributes & FILE_ATTRIBUTE_DIRECTORY != 0
                     && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0;
                 if hit || descend {
                     let mut name = folder.clone();
                     if !name.is_empty() {
-                        name.push("\\");
+                        name.push(std::path::MAIN_SEPARATOR_STR);
                     }
-                    name.push(&last);
+                    name.push(last);
+                    #[cfg(target_os = "linux")]
+                    let descend = descend && !unreal.contains(&root.join(&name));
                     if hit {
-                        found.push(Entry::new(
-                            &name,
-                            meta.file_size(),
-                            meta.last_write_time(),
-                            attributes,
-                        ));
+                        found.push(Entry::new(&name, size, modified, attributes));
                         total += 1;
                     }
                     if descend {
@@ -261,6 +323,7 @@ pub fn search(
 
 /// A byte string that orders names the way the user's language does, ignoring
 /// case and treating digits as numbers ("file2" before "file10").
+#[cfg(windows)]
 pub fn sort_key(name: &[u16]) -> Box<[u8]> {
     let flags = LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
     let map = |out: *mut u8, len: usize| unsafe {
@@ -291,6 +354,87 @@ pub fn sort_key(name: &[u16]) -> Box<[u8]> {
         map(key.as_mut_ptr(), key.len());
     }
     key.into()
+}
+
+/// A byte string that orders names as people do, ignoring case and accents and
+/// treating digits as numbers ("file2" before "file10").
+#[cfg(target_os = "linux")]
+pub fn sort_key(name: &[u16]) -> Box<[u8]> {
+    // The first byte of each part says what it is: dots come before spaces, so
+    // that "a.txt" is before "a (2).txt", then symbols, numbers and letters.
+    const SYMBOL: u8 = 0x50;
+    const NUMBER: u8 = 0x60;
+    const LETTER: u8 = 0x80;
+    let mut key = Vec::with_capacity(name.len() + 8);
+    let mut chars = char::decode_utf16(name.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            let mut digits = Vec::new();
+            let mut next = Some(c);
+            while let Some(d) = next {
+                if d != '0' || !digits.is_empty() {
+                    digits.push(d as u8);
+                }
+                next = chars.next_if(char::is_ascii_digit);
+            }
+            // Longer numbers are larger.
+            key.push(NUMBER);
+            key.extend((digits.len() as u16).to_be_bytes());
+            key.extend(digits);
+            continue;
+        }
+        for c in c.to_lowercase() {
+            match base_letter(c) {
+                '.' => key.push(1),
+                ' ' => key.push(2),
+                c @ 'a'..='z' => key.push(c as u8),
+                // Without the gaps for digits and letters these stay below SYMBOL.
+                c if c.is_ascii() => {
+                    let gap = match c {
+                        ..'0' => 0,
+                        ..'A' => 10,
+                        ..'a' => 36,
+                        _ => 62,
+                    };
+                    key.push(3 + c as u8 - gap);
+                }
+                // An accent on its own, belonging to the letter before it.
+                '\u{300}'..='\u{36F}' => {}
+                c => {
+                    key.push(if c.is_alphanumeric() { LETTER } else { SYMBOL });
+                    key.extend(&(c as u32).to_be_bytes()[1..]);
+                }
+            }
+        }
+    }
+    key.into()
+}
+
+/// The common accents are sorted with their letter.
+#[cfg(target_os = "linux")]
+fn base_letter(c: char) -> char {
+    match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => 's',
+        'ţ' | 'ť' | 'ț' => 't',
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    }
 }
 
 fn compare_names(a: &Entry, b: &Entry) -> Ordering {
@@ -435,9 +579,12 @@ pub fn renamed(
 
 /// The folders from just below `top` down to `path`, or None if it isn't inside.
 pub fn below(path: &Path, top: &Path) -> Option<Vec<PathBuf>> {
+    #[cfg(windows)]
     let lower = |p: &Path| -> Vec<String> {
         p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
     };
+    #[cfg(target_os = "linux")]
+    let lower = |p: &Path| -> Vec<OsString> { p.components().map(|c| c.as_os_str().to_owned()).collect() };
     let (all, start) = (lower(path), lower(top));
     if start.is_empty() || !all.starts_with(&start) {
         return None;
@@ -477,6 +624,9 @@ pub fn format_time(filetime: u64) -> String {
     if filetime == 0 {
         return String::new();
     }
+    #[cfg(target_os = "linux")]
+    return clock::format(filetime);
+    #[cfg(windows)]
     unsafe {
         let ft = FILETIME {
             dwLowDateTime: filetime as u32,
@@ -512,9 +662,9 @@ pub fn format_time(filetime: u64) -> String {
     }
 }
 
-/// Turns what was typed in the address bar into a full path.
 /// The folder a program was started with. Windows passes a drive as "C:\", where
 /// the backslash turns the closing quote into a part of the text.
+#[cfg(windows)]
 pub fn start_folder(arg: &OsStr) -> Option<PathBuf> {
     let text = arg.to_string_lossy();
     match text.strip_suffix('"') {
@@ -524,6 +674,58 @@ pub fn start_folder(arg: &OsStr) -> Option<PathBuf> {
     }
 }
 
+/// The folder a program was started with: a path or a file:// address.
+#[cfg(target_os = "linux")]
+pub fn start_folder(arg: &OsStr) -> Option<PathBuf> {
+    if arg.is_empty() {
+        return None;
+    }
+    let path = arg.to_str().and_then(crate::shell::from_uri).unwrap_or_else(|| arg.into());
+    Some(tidy(&std::path::absolute(path).ok()?))
+}
+
+/// Turns what was typed in the address bar into a full path.
+#[cfg(target_os = "linux")]
+pub fn resolve_input(input: &str, current: &Path) -> Option<PathBuf> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Names may well begin or end with a space.
+    let exact = current.join(input);
+    if text.len() != input.len() && exact.symlink_metadata().is_ok() {
+        return Some(tidy(&exact));
+    }
+    let bare = ['"', '\''].iter().find_map(|&q| text.strip_prefix(q)?.strip_suffix(q)).unwrap_or(text);
+    if bare.is_empty() {
+        return None;
+    }
+    if let Some(path) = crate::shell::from_uri(bare) {
+        return Some(tidy(&path));
+    }
+    let path = match bare.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => crate::shell::home().join(rest.trim_start_matches('/')),
+        _ => current.join(bare),
+    };
+    Some(tidy(&std::path::absolute(path).ok()?))
+}
+
+/// Takes "." and ".." out of a full path, the way they read.
+#[cfg(target_os = "linux")]
+fn tidy(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => drop(out.pop()),
+            std::path::Component::CurDir => {}
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+/// Turns what was typed in the address bar into a full path.
+#[cfg(windows)]
 pub fn resolve_input(input: &str, current: &Path) -> Option<PathBuf> {
     let text = input.trim().trim_matches('"').trim();
     if text.is_empty() {
@@ -539,6 +741,19 @@ pub fn resolve_input(input: &str, current: &Path) -> Option<PathBuf> {
 
 /// An error in words, without the "(os error 5)" part.
 pub fn plain(e: &std::io::Error) -> String {
+    #[cfg(target_os = "linux")]
+    match e.raw_os_error() {
+        Some(libc::ENOSPC) => return "there isn't enough free space".into(),
+        Some(libc::EDQUOT) => return "your share of this disk is full".into(),
+        Some(libc::EFBIG) => return "the file is too large for this disk".into(),
+        Some(libc::EACCES | libc::EPERM) => return "you don't have permission".into(),
+        Some(libc::ENOENT) => return "it isn't there any more".into(),
+        Some(libc::EEXIST | libc::ENOTEMPTY) => return "something else already has this name".into(),
+        Some(libc::EROFS) => return "this disk is read-only".into(),
+        Some(libc::ENAMETOOLONG) => return "the name is too long".into(),
+        Some(libc::EIO) => return "the disk didn't answer properly".into(),
+        _ => {}
+    }
     let text = e.to_string();
     text.split(" (os error").next().unwrap_or(&text).trim_end_matches('.').to_string()
 }
@@ -553,6 +768,25 @@ pub fn unused_name(folder: &Path, base: &str) -> String {
 }
 
 /// Checks a new file name; returns why it can't be used.
+#[cfg(target_os = "linux")]
+pub fn check_name(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() {
+        return Err("Please type a name.");
+    }
+    if matches!(name, "." | "..") {
+        return Err("This name stands for a folder already. Please choose another.");
+    }
+    if name.contains(['/', '\0']) {
+        return Err("A name can't contain a slash:  /");
+    }
+    if name.len() > 255 {
+        return Err("This name is too long.");
+    }
+    Ok(())
+}
+
+/// Checks a new file name; returns why it can't be used.
+#[cfg(windows)]
 pub fn check_name(name: &str) -> Result<(), &'static str> {
     // Windows drops dots and spaces at the end, so these would name nothing.
     if name.trim_end_matches(['.', ' ']).is_empty() {
@@ -578,8 +812,52 @@ pub fn check_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn to_wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
-    s.as_ref().encode_wide().chain(Some(0)).collect()
+/// A name as UTF-16. On Linux names are bytes: each one that isn't valid UTF-8
+/// becomes 0xDC00 + byte, which no valid text has, so `os` can bring it back.
+#[cfg(windows)]
+pub fn units(name: &OsStr) -> Vec<u16> {
+    name.encode_wide().collect()
+}
+#[cfg(target_os = "linux")]
+pub fn units(name: &OsStr) -> Vec<u16> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::with_capacity(name.len() + 1);
+    for part in name.as_bytes().utf8_chunks() {
+        out.extend(part.valid().encode_utf16());
+        out.extend(part.invalid().iter().map(|&b| 0xDC00 + b as u16));
+    }
+    out
+}
+
+/// The other way round.
+#[cfg(windows)]
+pub fn os(units: &[u16]) -> OsString {
+    OsString::from_wide(units)
+}
+#[cfg(target_os = "linux")]
+pub fn os(units: &[u16]) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let mut out = Vec::with_capacity(units.len());
+    for c in char::decode_utf16(units.iter().copied()) {
+        match c.map_err(|e| e.unpaired_surrogate()) {
+            Err(u @ 0xDC80..=0xDCFF) => out.push(u as u8),
+            c => out.extend(c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut [0; 4]).bytes()),
+        }
+    }
+    OsString::from_vec(out)
+}
+
+/// With a zero at the end, as Windows and `Name` want it.
+pub fn to_wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    let mut out = units(s.as_ref());
+    out.push(0);
+    out
+}
+
+/// A file time as `Entry::modified` has it.
+#[cfg(target_os = "linux")]
+pub fn filetime(time: std::time::SystemTime) -> u64 {
+    clock::from_system(time)
 }
 
 pub fn from_wide(buffer: &[u16]) -> String {
@@ -615,6 +893,7 @@ mod tests {
         assert_eq!(order(SortKey::Title, true), "zabcdefg");
     }
 
+    #[cfg(windows)]
     #[test]
     fn start_folders() {
         let f = |s: &str| start_folder(OsStr::new(s)).unwrap();
@@ -624,6 +903,7 @@ mod tests {
         assert_eq!(f("\\\\srv\\share\\\""), Path::new(r"\\srv\share\"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn folders_below_a_place() {
         let list = |a: &str, b: &str| below(Path::new(a), Path::new(b));
@@ -696,6 +976,7 @@ mod tests {
         assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.0 GB");
     }
 
+    #[cfg(windows)]
     #[test]
     fn resolves_typed_paths() {
         let cur = Path::new(r"C:\Users\me");
@@ -707,6 +988,7 @@ mod tests {
         assert!(r("  ").is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn checks_names() {
         for good in ["notes.txt", ".gitignore", "console", "COM10", "com", "a.nul", "ünï 😀"] {
@@ -739,6 +1021,7 @@ mod tests {
         assert!(read_folder(&d).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn splits_relative_names() {
         fn sendable<T: Send>(_: &T) {}
@@ -821,6 +1104,7 @@ mod tests {
         assert_eq!(renamed("a.txt", "b", true, true, false), "b");
     }
 
+    #[cfg(windows)]
     fn junction(link: &Path, target: &Path) {
         let ok = std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
@@ -836,9 +1120,10 @@ mod tests {
             assert!(!b.is_empty());
             all.extend(b);
         });
-        names(&all)
+        all.iter().map(|e| e.name().to_string_lossy().into_owned()).collect()
     }
 
+    #[cfg(windows)]
     #[test]
     fn searches_below_without_following_links() {
         let d = temp("search");
@@ -872,6 +1157,111 @@ mod tests {
         std::fs::write(d.join("x"), "").unwrap();
         search(&d, "x", true, &AtomicBool::new(true), &mut |_| panic!("cancelled"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        #[test]
+        fn every_name_survives() {
+            for name in [
+                &b"plain"[..], b"", b"\xFF", b"a\xC3", b"\xC3\xA9\xE9", b"\xF0\x9F\x98\x80\x80\x9F", b"\xED\xA0\x80",
+                b"\xED\xB2\x80", b"\xF4\x90\x80\x80", b"\x80\xBF.txt",
+            ] {
+                let name = OsStr::from_bytes(name);
+                assert_eq!(os(&units(name)), name);
+                assert_eq!(Entry::new(name, 0, 0, 0).name(), name);
+            }
+            let mut seed = 7u32;
+            for _ in 0..50_000 {
+                let mut next = || {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 20) as usize
+                };
+                let bytes = (0..next() % 9).map(|_| [0xC3, 0xED, 0xF0, 0x9F, 0x80, 0xBF, 0xA0, 0xB2, b'a'][next() % 9]).collect();
+                let name = OsString::from_vec(bytes);
+                assert_eq!(os(&units(&name)), name);
+            }
+            assert_eq!(from_wide(&to_wide(OsStr::from_bytes(b"a\xFFb"))), "a\u{FFFD}b");
+        }
+
+        #[test]
+        fn paths_from_outside() {
+            let f = |s: &[u8]| start_folder(OsStr::from_bytes(s)).unwrap();
+            assert_eq!(f(b"/a b/../c/./"), Path::new("/c"));
+            assert_eq!(f(b"/a\xFF"), Path::new(OsStr::from_bytes(b"/a\xFF")));
+            assert_eq!(f(b"file:///a%20b/%C3%A9%FF"), Path::new(OsStr::from_bytes(b"/a b/\xC3\xA9\xFF")));
+            assert!(f(b"rel").is_absolute() && start_folder(OsStr::new("")).is_none());
+            let r = |s| resolve_input(s, Path::new("/home/me"));
+            assert_eq!(r("..").unwrap(), Path::new("/home"));
+            assert_eq!(r("../../../..").unwrap(), Path::new("/"));
+            assert_eq!(r(" Docs/ ").unwrap(), Path::new("/home/me/Docs"));
+            assert_eq!(r("\"/a b\"").unwrap(), Path::new("/a b"));
+            assert_eq!(r("~").unwrap(), crate::shell::home());
+            assert_eq!(r("~/x").unwrap(), crate::shell::home().join("x"));
+            assert_eq!(r("~x").unwrap(), Path::new("/home/me/~x"));
+            assert_eq!(r("file:///tmp/%41").unwrap(), Path::new("/tmp/A"));
+            assert!(r("  ").is_none() && r("''").is_none());
+        }
+
+        #[test]
+        fn below_minds_case() {
+            let list = |a: &str, b: &str| below(Path::new(a), Path::new(b));
+            assert_eq!(list("/a/b", "/"), Some(vec!["/a".into(), "/a/b".into()]));
+            assert_eq!(list("/Home/x", "/home"), None);
+            assert_eq!(list("/ab", "/a"), None);
+            assert_eq!(list("/a", "/a"), Some(vec![]));
+        }
+
+        #[test]
+        fn names_and_their_parts() {
+            for good in ["notes.txt", ".gitignore", "a:b", "what?", "NUL", "dot.", "ünï 😀", "a\\b", &"é".repeat(127)] {
+                assert!(check_name(good).is_ok(), "{good}");
+            }
+            for bad in ["", " ", ".", "..", "a/b", "a\0b", &"é".repeat(128)] {
+                assert!(check_name(bad).is_err(), "{bad}");
+            }
+            let e = file("b/deep.er/Z \\a.TXT", 0, 0);
+            assert_eq!((e.file_name(), e.folder_part(), e.extension()), ("Z \\a.TXT".into(), "b/deep.er".into(), "txt".into()));
+            assert_eq!(dir("/").file_name(), "/");
+        }
+
+        #[test]
+        fn sorts_like_people() {
+            let want = ["_x", "~", "007", "7a", "a\u{301}", "a.txt", "a (2).txt", "a2", "Ä2", "a10", "b", "é", "Ea", "日"];
+            let mut e: Vec<_> = want.iter().rev().map(|n| file(n, 0, 0)).collect();
+            sort(&mut e, SortKey::Name, false);
+            assert_eq!(names(&e), want);
+        }
+
+        #[test]
+        fn lists_and_searches() {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let d = temp("search");
+            std::fs::create_dir_all(d.join("a/b/Match ü")).unwrap();
+            std::fs::create_dir_all(d.join(".secret")).unwrap();
+            for f in ["a/b/match.txt", "a/b/Match ü/x.log", "MATCH.md", "a/other", ".secret/match"] {
+                std::fs::write(d.join(f), "1").unwrap();
+            }
+            let odd = OsStr::from_bytes(b"match\xFF");
+            std::fs::write(d.join(odd), "12").unwrap();
+            symlink(&d, d.join("a/match loop")).unwrap();
+            symlink("nowhere", d.join("a/broken")).unwrap();
+            std::fs::set_permissions(d.join("a/other"), PermissionsExt::from_mode(0o444)).unwrap();
+            let hits = find(&d, " match ", false);
+            assert_eq!(hits.len(), 5, "{hits:?}");
+            assert!(hits.contains(&"a/b/match.txt".into()) && hits.contains(&"a/match loop".into()));
+            assert_eq!(find(&d, "match", true).len(), 6);
+            let a = read_folder(&d.join("a")).unwrap();
+            let bits = |n: &str| a.iter().find(|e| e.file_name() == n).map(|e| e.attributes);
+            assert_eq!((bits("match loop"), bits("broken"), bits("other"), bits("b")), (Some(0x410), Some(0x400), Some(1), Some(0x10)));
+            let all = read_folder(&d).unwrap();
+            assert!(all.iter().any(|e| e.name() == odd && e.size == 2 && d.join(e.name()).exists()));
+            assert!(all.iter().find(|e| e.file_name() == ".secret").unwrap().is_hidden());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     /// Timings with 100,000 files: cargo test --release -- --ignored --nocapture

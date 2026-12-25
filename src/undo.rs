@@ -1,18 +1,25 @@
 //! Runs file actions and remembers how to take them back.
 //!
 //! Undo only touches what an action is known to have made or moved. It never
-//! replaces a file, and anything it removes goes to the Recycle Bin.
+//! replaces a file, and anything it removes goes to the Recycle Bin (the Trash
+//! on Linux).
 
+#[cfg(windows)]
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::{Duration, SystemTime};
 
-use windows_sys::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{GetVolumePathNameW, MoveFileExW};
 
+#[cfg(windows)]
 use crate::model::{from_wide, to_wide};
 use crate::shell::{self, FileOp};
+use crate::window::Handle;
+
+const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -55,18 +62,57 @@ fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
+#[cfg(windows)]
 fn is_gone(path: &Path) -> bool {
     path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
+#[cfg(windows)]
 fn key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
 /// Runs a file action. The second value is how to undo what really happened,
 /// which can be something even when the action failed or was cancelled.
+#[cfg(target_os = "linux")]
 pub fn perform(
-    owner: HWND,
+    owner: Handle,
+    op: FileOp,
+    sources: &[PathBuf],
+    dest: Option<&Path>,
+    flags: u32,
+) -> (Result<bool, String>, Option<Undo>) {
+    let before = if op == FileOp::Delete { sources.iter().filter(|p| exists(p)).count() } else { 0 };
+    // Tells exactly where everything went, as nothing is ever replaced.
+    let mut landed = Vec::new();
+    let result = shell::run_file_op_mapped(owner, op, sources, dest, flags, &mut landed);
+    let mut missed = 0;
+    if op == FileOp::Delete {
+        missed = before - sources.iter().filter(|p| exists(p)).count().min(before);
+    }
+    let steps: Vec<_> = landed
+        .into_iter()
+        .filter_map(|(from, now)| match op {
+            FileOp::Copy => Some(Step::Remove(now)),
+            FileOp::Move => Some(Step::Back { now, before: from }),
+            FileOp::Recycle => Some(Step::Restore { info: crate::trash::info_of(&now)?, data: now, before: from }),
+            FileOp::Delete => None,
+        })
+        .collect();
+    let label = match op {
+        FileOp::Copy => "copy",
+        FileOp::Move => "move",
+        FileOp::Recycle | FileOp::Delete => "delete",
+    };
+    let undo = (!steps.is_empty() || missed > 0).then_some(Undo { label, steps, missed });
+    (result, undo)
+}
+
+/// Runs a file action. The second value is how to undo what really happened,
+/// which can be something even when the action failed or was cancelled.
+#[cfg(windows)]
+pub fn perform(
+    owner: Handle,
     op: FileOp,
     sources: &[PathBuf],
     dest: Option<&Path>,
@@ -139,6 +185,7 @@ pub fn perform(
     (result, undo)
 }
 
+#[cfg(windows)]
 fn volume_of(path: &Path) -> PathBuf {
     let wide = to_wide(path);
     let mut root = vec![0u16; wide.len().max(260) + 1];
@@ -148,6 +195,7 @@ fn volume_of(path: &Path) -> PathBuf {
     from_wide(&root).into()
 }
 
+#[cfg(windows)]
 /// What has gone into a drive's Recycle Bin since `start`: original path (as a
 /// key) to the kept file and the small file describing it.
 fn recycled(volume: &Path, start: SystemTime) -> HashMap<String, (PathBuf, PathBuf)> {
@@ -177,6 +225,7 @@ fn recycled(volume: &Path, start: SystemTime) -> HashMap<String, (PathBuf, PathB
     found
 }
 
+#[cfg(windows)]
 /// Reads a Recycle Bin description: when it was deleted and from where.
 fn parse_info(b: &[u8]) -> Option<(u64, PathBuf)> {
     let number = |at: usize| Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?));
@@ -190,6 +239,13 @@ fn parse_info(b: &[u8]) -> Option<(u64, PathBuf)> {
 }
 
 /// Moves within a drive; fails rather than replacing anything.
+#[cfg(target_os = "linux")]
+pub fn put_back(now: &Path, before: &Path) -> io::Result<()> {
+    shell::ops::put(now, before)
+}
+
+/// Moves within a drive; fails rather than replacing anything.
+#[cfg(windows)]
 pub fn put_back(now: &Path, before: &Path) -> io::Result<()> {
     let (a, b) = (to_wide(now), to_wide(before));
     if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 {
@@ -198,10 +254,13 @@ pub fn put_back(now: &Path, before: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 const NOT_SAME_DEVICE: i32 = 17;
+#[cfg(target_os = "linux")]
+const NOT_SAME_DEVICE: i32 = libc::EXDEV;
 
 /// Takes an action back. What couldn't be undone is returned for another try.
-pub fn run(owner: HWND, undo: Undo, flags: u32) -> (Result<String, String>, Option<Undo>) {
+pub fn run(owner: Handle, undo: Undo, flags: u32) -> (Result<String, String>, Option<Undo>) {
     let Undo { label, steps, missed } = undo;
     if steps.is_empty() {
         let why = match label {
@@ -258,11 +317,21 @@ fn explain(error: io::Error, before: &Path) -> String {
         io::ErrorKind::AlreadyExists => format!("Can't undo: another \u{201C}{name}\u{201D} is there now."),
         io::ErrorKind::NotFound => format!("Can't undo: \u{201C}{name}\u{201D} or its folder is no longer there."),
         io::ErrorKind::PermissionDenied => format!("Can't undo: \u{201C}{name}\u{201D} is in use or protected."),
-        _ => format!("Can't undo for \u{201C}{name}\u{201D}: {error}"),
+        _ => format!("Can't undo for \u{201C}{name}\u{201D}: {}", crate::model::plain(&error)),
     }
 }
 
-fn move_back(owner: HWND, now: &Path, before: &Path, flags: u32) -> Result<(), String> {
+#[cfg(target_os = "linux")]
+fn move_back(_: Handle, now: &Path, before: &Path, _: u32) -> Result<(), String> {
+    match put_back(now, before) {
+        // To another disk, which copies first.
+        Err(e) if e.raw_os_error() == Some(NOT_SAME_DEVICE) => shell::move_exactly(now, before),
+        other => other.map_err(|e| explain(e, before)),
+    }
+}
+
+#[cfg(windows)]
+fn move_back(owner: Handle, now: &Path, before: &Path, flags: u32) -> Result<(), String> {
     match put_back(now, before) {
         Err(e) if e.raw_os_error() == Some(NOT_SAME_DEVICE) => {}
         other => return other.map_err(|e| explain(e, before)),
@@ -282,18 +351,26 @@ fn move_back(owner: HWND, now: &Path, before: &Path, flags: u32) -> Result<(), S
 
 fn restore(data: &Path, info: &Path, before: &Path) -> Result<(), String> {
     if !exists(data) {
-        return Err(format!("\u{201C}{}\u{201D} is no longer in the Recycle Bin.", name_of(before)));
+        return Err(format!("\u{201C}{}\u{201D} is no longer in the {BIN}.", name_of(before)));
     }
     if let Some(folder) = before.parent() {
         std::fs::create_dir_all(folder).map_err(|e| explain(e, before))?;
     }
+    #[cfg(target_os = "linux")]
+    move_back(0, data, before, 0)?;
+    #[cfg(windows)]
     put_back(data, before).map_err(|e| explain(e, before))?;
     let _ = std::fs::remove_file(info);
+    #[cfg(windows)]
     shell::folder_changed(info.parent().unwrap_or(info));
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
+#[path = "linux/undo_tests.rs"]
+mod tests;
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::fs;

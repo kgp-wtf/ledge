@@ -1,0 +1,47 @@
+# Maintainer: kgp-wtf <226929986+kgp-wtf@users.noreply.github.com>
+pkgname=ledge
+pkgver=1.6.0
+pkgrel=1
+pkgdesc="A lightweight, modern file explorer"
+arch=(x86_64)
+url="https://github.com/kgp-wtf/ledge"
+license=(MIT)
+depends=(cairo pango wayland libxkbcommon hicolor-icon-theme shared-mime-info)
+makedepends=(cargo)
+optdepends=(
+    "inter-font: the font Ledge looks best with"
+    "breeze-icons: icons for files"
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=(SKIP) # it cannot be known here: this file is part of that archive
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export CARGO_TARGET_DIR=target
+    # A damaged picture then only loses its thumbnail.
+    export CARGO_PROFILE_RELEASE_PANIC=unwind
+    cargo build --frozen --release
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    export CARGO_TARGET_DIR=target CARGO_PROFILE_RELEASE_PANIC=unwind
+    cargo test --frozen --release
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm755 target/release/ledge "$pkgdir/usr/bin/ledge"
+    install -Dm644 packaging/linux/ledge.desktop "$pkgdir/usr/share/applications/ledge.desktop"
+    for icon in packaging/linux/icons/*.png; do
+        size="$(basename "$icon" .png)"
+        install -Dm644 "$icon" "$pkgdir/usr/share/icons/hicolor/${size}x$size/apps/ledge.png"
+    done
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 licenses/* -t "$pkgdir/usr/share/licenses/$pkgname"
+}

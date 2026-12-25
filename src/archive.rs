@@ -6,12 +6,15 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+#[cfg(windows)]
 use windows_sys::Win32::System::Time::*;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
@@ -23,7 +26,7 @@ use crate::{model, shell, undo};
 pub struct Done {
     /// The new ZIP file or folder.
     pub path: PathBuf,
-    /// Links that were left out.
+    /// Links that were left out (on Linux also pipes and devices).
     pub skipped: usize,
 }
 
@@ -120,6 +123,8 @@ struct Item {
     dir: bool,
     size: u64,
     modified: u64,
+    #[cfg(target_os = "linux")]
+    mode: u32,
 }
 
 /// Lists a file, or a folder with all in it. Links aren't followed: they could
@@ -128,13 +133,24 @@ fn gather(path: PathBuf, name: String, items: &mut Vec<Item>, skipped: &mut usiz
     meter.add(0)?;
     let cant = |e: io::Error| problem(format!("Couldn't read \u{201C}{}\u{201D}: {}", name_of(&path), model::plain(&e)));
     let info = path.symlink_metadata().map_err(cant)?;
-    if info.is_symlink() {
+    if info.is_symlink() || !(info.is_dir() || info.is_file()) {
         *skipped += 1;
         return Ok(());
     }
     let dir = info.is_dir();
     let size = if dir { 0 } else { info.len() };
-    items.push(Item { path: path.clone(), name: name.clone(), dir, size, modified: info.last_write_time() });
+    items.push(Item {
+        path: path.clone(),
+        name: name.clone(),
+        dir,
+        size,
+        #[cfg(windows)]
+        modified: info.last_write_time(),
+        #[cfg(target_os = "linux")]
+        modified: info.modified().map_or(0, model::filetime),
+        #[cfg(target_os = "linux")]
+        mode: std::os::unix::fs::PermissionsExt::mode(&info.permissions()) & 0o777,
+    });
     if dir {
         for entry in fs::read_dir(&path).map_err(cant)? {
             let entry = entry.map_err(cant)?;
@@ -204,6 +220,10 @@ fn write_zip(file: File, items: &[Item], meter: &mut Meter) -> Result<()> {
         if let Some(time) = to_zip_time(item.modified) {
             options = options.last_modified_time(time);
         }
+        #[cfg(target_os = "linux")]
+        {
+            options = options.unix_permissions(item.mode);
+        }
         if item.dir {
             zip.add_directory(item.name.as_str(), options).map_err(failed)?;
             continue;
@@ -219,7 +239,22 @@ fn write_zip(file: File, items: &[Item], meter: &mut Meter) -> Result<()> {
 
 // ---- opening ---------------------------------------------------------------
 
+/// The path an entry may have on Linux. `None` if it points outside.
+#[cfg(target_os = "linux")]
+fn safe_parts(name: &str, windows_made: bool) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for part in name.split(|c| c == '/' || (windows_made && c == '\\')) {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ => parts.push(part.chars().map(|c| if (c as u32) < 32 { '_' } else { c }).collect()),
+        }
+    }
+    Some(parts)
+}
+
 /// The path an entry may have on Windows. `None` if it points outside.
+#[cfg(windows)]
 fn safe_parts(name: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     for part in name.split(['/', '\\']) {
@@ -253,7 +288,11 @@ pub fn extract(zip: &Path, stop: &AtomicBool, tell: &dyn Fn(u32)) -> Result<Done
             problem(format!("Couldn't read \u{201C}{shown}\u{201D}: {}", model::plain(&e)))
         }
         ZipError::UnsupportedArchive(_) => {
-            problem("This ZIP file is packed in a way Ledge can't open. Try \u{201C}Show Windows menu\u{201D}.")
+            problem(if cfg!(windows) {
+                "This ZIP file is packed in a way Ledge can't open. Try \u{201C}Show Windows menu\u{201D}."
+            } else {
+                "This ZIP file is packed in a way Ledge can't open. Try \u{201C}Open with\u{201D}."
+            })
         }
         _ => problem(format!("\u{201C}{shown}\u{201D} is damaged or isn't a ZIP file.")),
     };
@@ -261,6 +300,9 @@ pub fn extract(zip: &Path, stop: &AtomicBool, tell: &dyn Fn(u32)) -> Result<Done
     let mut archive = ZipArchive::new(BufReader::with_capacity(256 * 1024, file)).map_err(failed)?;
     let mut meter = Meter::new(0, stop, tell);
     let (mut entries, mut skipped) = (Vec::new(), 0);
+    // Some old Windows programs write "a\b", which is a plain name here.
+    #[cfg(target_os = "linux")]
+    let windows_made = !archive.file_names().any(|n| n.contains('/'));
     for index in 0..archive.len() {
         meter.add(0)?;
         let e = archive.by_index_raw(index).map_err(failed)?;
@@ -271,7 +313,12 @@ pub fn extract(zip: &Path, stop: &AtomicBool, tell: &dyn Fn(u32)) -> Result<Done
             skipped += 1;
             continue;
         }
-        let Some(parts) = safe_parts(e.name()) else {
+        #[cfg(windows)]
+        let parts = safe_parts(e.name());
+        // Many programs don't say that their names are UTF-8.
+        #[cfg(target_os = "linux")]
+        let parts = safe_parts(std::str::from_utf8(e.name_raw()).unwrap_or(e.name()), windows_made);
+        let Some(parts) = parts else {
             return Err(problem("This ZIP file tries to write outside its folder, so it wasn't extracted."));
         };
         if !parts.is_empty() {
@@ -298,6 +345,7 @@ pub fn extract(zip: &Path, stop: &AtomicBool, tell: &dyn Fn(u32)) -> Result<Done
     let mut made = Made { files: Vec::new(), dirs: Vec::new(), known: HashSet::new() };
     made.dir(&root)?;
     // Windows warns about programs from the internet by this mark.
+    #[cfg(windows)]
     let mark = fs::read(stream(zip)).ok();
     let mut work = || -> Result<()> {
         for e in &entries {
@@ -317,8 +365,13 @@ pub fn extract(zip: &Path, stop: &AtomicBool, tell: &dyn Fn(u32)) -> Result<Done
             let mut to = OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| cant_write(name, &e))?;
             made.files.push(path.clone());
             meter.copy(&mut from, &mut to, e.size, name)?;
+            #[cfg(windows)]
             if let Some(mark) = &mark {
                 let _ = fs::write(stream(&path), mark);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mode) = from.unix_mode() {
+                keep_mode(&to, mode);
             }
             if let Some(time) = from.last_modified().and_then(from_zip_time) {
                 let _ = to.set_modified(time);
@@ -336,6 +389,19 @@ pub fn extract(zip: &Path, stop: &AtomicBool, tell: &dyn Fn(u32)) -> Result<Done
     }
 }
 
+/// A program stays one, and a file that only its owner may read stays private.
+/// Nobody gets more rights than new files give, and never those of the owner.
+#[cfg(target_os = "linux")]
+fn keep_mode(file: &File, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(info) = file.metadata() {
+        let new = info.permissions().mode() & 0o666;
+        let most = new | (new & 0o444) >> 2;
+        let _ = file.set_permissions(PermissionsExt::from_mode(most & mode | 0o600));
+    }
+}
+
+#[cfg(windows)]
 fn stream(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(":Zone.Identifier");
@@ -378,6 +444,30 @@ impl Made {
 // ---- times -----------------------------------------------------------------
 
 /// ZIP files hold local time in steps of two seconds, from 1980 on.
+#[cfg(target_os = "linux")]
+fn to_zip_time(ticks: u64) -> Option<DateTime> {
+    let t = model::clock::local(ticks)?;
+    DateTime::from_date_and_time(t.wYear, t.wMonth as u8, t.wDay as u8, t.wHour as u8, t.wMinute as u8, t.wSecond as u8).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn from_zip_time(t: DateTime) -> Option<SystemTime> {
+    use model::clock::{from_local, SYSTEMTIME};
+    const TO_1970: u64 = 116_444_736_000_000_000;
+    let ticks = from_local(&SYSTEMTIME {
+        wYear: t.year(),
+        wMonth: t.month() as u16,
+        wDayOfWeek: 0,
+        wDay: t.day() as u16,
+        wHour: t.hour() as u16,
+        wMinute: t.minute() as u16,
+        wSecond: t.second() as u16,
+    })?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(ticks.checked_sub(TO_1970)? * 100))
+}
+
+/// ZIP files hold local time in steps of two seconds, from 1980 on.
+#[cfg(windows)]
 fn to_zip_time(ticks: u64) -> Option<DateTime> {
     let f = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     unsafe {
@@ -389,6 +479,7 @@ fn to_zip_time(ticks: u64) -> Option<DateTime> {
     }
 }
 
+#[cfg(windows)]
 fn from_zip_time(t: DateTime) -> Option<SystemTime> {
     const TO_1970: u64 = 116_444_736_000_000_000;
     unsafe {
@@ -493,12 +584,55 @@ mod tests {
             assert!(why(extract(&zip, &go(), &|_| ())).contains("outside"), "{name}");
             assert_eq!((names(&d), names(&d.join("in"))), (vec!["in".to_string()], vec!["bad.zip".to_string()]));
         }
+        #[cfg(target_os = "linux")]
+        {
+            odd(&zip, &[("/abs.txt", "1"), ("a\\b:c", "2"), ("x/dot.", "3"), ("\u{1}", "4"), ("ü 😀", "5")]);
+            let out = extract(&zip, &go(), &|_| ()).unwrap().path;
+            assert_eq!(names(&out), ["_", "a\\b:c", "abs.txt", "x", "ü 😀"]);
+            fs::remove_dir_all(&d).unwrap();
+        }
+        #[cfg(windows)]
         odd(&zip, &[("/abs.txt", "1"), ("C:\\win.txt", "2"), ("a.txt:hidden", "3"), ("NUL", "4"), ("Dot.", "5"), ("dot", "6"), ("q?/x", "7")]);
+        #[cfg(windows)]
         let out = extract(&zip, &go(), &|_| ()).unwrap().path;
+        #[cfg(windows)]
         assert_eq!(names(&out), ["C_", "Dot", "_NUL", "a.txt_hidden", "abs.txt", "dot (2)", "q_"]);
+        #[cfg(windows)]
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keeps_programs_but_no_special_rights() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = temp("modes");
+        let from = d.join("in");
+        fs::create_dir(&from).unwrap();
+        for (name, mode) in [("run", 0o4755), ("own", 0o600), ("text", 0o644), ("fixed", 0o444), ("all", 0o777)] {
+            fs::write(from.join(name), name).unwrap();
+            fs::set_permissions(from.join(name), PermissionsExt::from_mode(mode)).unwrap();
+        }
+        symlink("/etc/passwd", from.join("link")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(from.join("pipe")).status().unwrap().success());
+        let made = compress(&[from], &d, &go(), &|_| ()).unwrap();
+        assert_eq!(made.skipped, 2);
+        let out = extract(&made.path, &go(), &|_| ()).unwrap().path;
+        let mode = |n: &str| out.join(n).metadata().unwrap().permissions().mode() & 0o7777;
+        assert_eq!((mode("run"), mode("own"), mode("text"), mode("fixed"), mode("all")), (0o755, 0o600, 0o644, 0o644, 0o755));
+        // A ZIP file with a link that leads out, and files "in" it.
+        let bad = d.join("bad.zip");
+        let mut zip = ZipWriter::new(File::create(&bad).unwrap());
+        zip.add_symlink("out", "/tmp", SimpleFileOptions::default()).unwrap();
+        zip.start_file("out/ledge-escaped", SimpleFileOptions::default().unix_permissions(0o6777)).unwrap();
+        zip.finish().unwrap();
+        let done = extract(&bad, &go(), &|_| ()).unwrap();
+        assert_eq!((done.skipped, Path::new("/tmp/ledge-escaped").exists()), (1, false));
+        assert!(done.path.join("out").symlink_metadata().unwrap().is_dir());
+        assert_eq!(done.path.join("out/ledge-escaped").metadata().unwrap().permissions().mode() & 0o7000, 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn keeps_the_mark_of_the_internet() {
         let d = temp("mark");

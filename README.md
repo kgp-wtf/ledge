@@ -1,22 +1,37 @@
 # Ledge
 
-A lightweight, modern file explorer for Windows 11, written in Rust. One small
-.exe with no installer or runtime. It draws its own frosted-glass interface and
-follows the Windows dark or light theme.
+A lightweight, modern file explorer for Windows 11 and Linux, written in Rust.
+One small program with no runtime. It draws its own frosted-glass interface and
+follows the dark or light theme of the system.
 
 ![Ledge showing a folder of pictures](assets/screenshot.png)
 
 ## Download
+
+### Windows
 
 Get either file from the [latest release](https://github.com/kgp-wtf/ledge/releases/latest). Both are for 64-bit Windows 11.
 
 - **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
   and an uninstaller. It doesn't need administrator rights.
 - **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
-  a folder to open: `Ledge-1.5.2-Portable.exe "D:\some\folder"`.
+  a folder to open: `Ledge-1.6.0-Portable.exe "D:\some\folder"`.
 
 The files aren't signed, so Windows may say it protected your PC. If you trust
 this project, choose More info, then Run anyway. You can also build it yourself.
+
+### Arch Linux
+
+Ledge needs a Wayland desktop. On KDE Plasma the glass blurs what is behind the
+window. Get `ledge-…-x86_64.pkg.tar.zst` from the [latest release](https://github.com/kgp-wtf/ledge/releases/latest)
+and install it with `sudo pacman -U` and its name, or build it yourself:
+
+    git clone https://github.com/kgp-wtf/ledge
+    cd ledge/packaging/arch
+    makepkg -si
+
+**Open folders with Ledge** in the `...` menu makes other apps open folders in it.
+Settings are kept in `~/.config/ledge/settings.txt`.
 
 ## Good to know
 
@@ -69,7 +84,8 @@ this project, choose More info, then Run anyway. You can also build it yourself.
 
 - Screen readers can't read the window, because Ledge draws everything itself.
 - There is no redo.
-- Only tried on Windows 11.
+- Only tried on Windows 11, and on Arch Linux with KWin and Sway.
+- On Linux there is no X11 version, and disks that aren't mounted don't show.
 
 ## Keys
 
@@ -103,11 +119,15 @@ for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
 - `model.rs`, `settings.rs`, `quick.rs`, `group.rs`, `input.rs` plain data and logic
 - `shell.rs`, `com.rs`, `images.rs`, `undo.rs`, `folders.rs`, `update.rs` everything that talks to Windows
 
+- `window.rs`, `events.rs` the window and what it reports
+- `src/linux/` the same for Linux, where a file replaces the one with its name
+
 ## Licence
 
 [MIT](LICENSE)
 
 Built with [windows-rs](https://github.com/microsoft/windows-rs) by Microsoft and
 [embed-manifest](https://crates.io/crates/embed-manifest), under their own licences.
+What the Linux version contains is listed in [licenses/linux.txt](licenses/linux.txt).
 
 The glass of menus is based on [rust-glass](https://github.com/MasterKPG/rust-glass) by Mohammad Amara, [MIT](licenses/rust-glass.txt).

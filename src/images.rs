@@ -3,24 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::ptr::null;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-};
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, INFINITE,
-    THREAD_PRIORITY_BELOW_NORMAL,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, MSG, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT,
-};
-
+#[cfg(windows)]
 use crate::com::{load_image, Pixels};
+#[cfg(not(windows))]
+use crate::pictures::{load_image, Pixels};
+use os::{pump, worker, Events};
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ImageKey {
@@ -60,8 +50,8 @@ struct Work {
 
 struct Shared {
     work: Mutex<Work>,
-    /// One auto-reset event per worker; handles kept as numbers to be Send.
-    events: [usize; WORKERS],
+    /// One auto-reset event per worker.
+    events: Events,
     wake: Box<dyn Fn() + Send + Sync>,
     load: Box<Loader>,
 }
@@ -70,22 +60,6 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, Work> {
         self.work.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn signal(&self) {
-        for event in self.events {
-            unsafe { SetEvent(event as _) };
-        }
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        for event in self.events {
-            if event != 0 {
-                unsafe { CloseHandle(event as _) };
-            }
-        }
-    }
 }
 
 /// Newest batch first, and top to bottom within it.
@@ -93,17 +67,6 @@ fn take_next(queue: &mut Vec<Job>) -> Option<Job> {
     let newest = queue.last()?.batch;
     let first = queue.iter().rposition(|job| job.batch != newest).map_or(0, |i| i + 1);
     Some(queue.remove(first))
-}
-
-fn worker(shared: Arc<Shared>, index: usize) {
-    unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-        work_loop(&shared, index);
-        if com {
-            CoUninitialize();
-        }
-    }
 }
 
 fn work_loop(shared: &Shared, index: usize) {
@@ -116,7 +79,7 @@ fn work_loop(shared: &Shared, index: usize) {
             take_next(&mut work.queue)
         };
         let Some(job) = job else {
-            wait(shared.events[index]);
+            shared.events.wait(index);
             continue;
         };
         let pixels = (shared.load)(&job.key, &job.sample);
@@ -135,26 +98,130 @@ fn work_loop(shared: &Shared, index: usize) {
     }
 }
 
-/// Sleeps until there is work. Shell code can leave hidden windows on this
-/// thread, and they must keep answering or they would stall other programs.
-fn wait(event: usize) {
-    let handle = event as _;
-    let result = unsafe {
-        MsgWaitForMultipleObjectsEx(1, &handle, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-    };
-    if result == WAIT_FAILED {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    pump();
-}
+/// The worker threads as Windows needs them: with COM and a message queue.
+#[cfg(windows)]
+mod os {
+    use std::ptr::null;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-fn pump() {
-    unsafe {
-        let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            DispatchMessageW(&msg);
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, INFINITE,
+        THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, MSG, MWMO_INPUTAVAILABLE,
+        PM_REMOVE, QS_ALLINPUT,
+    };
+
+    use super::{work_loop, Shared, WORKERS};
+
+    /// Handles kept as numbers to be Send.
+    pub struct Events([usize; WORKERS]);
+
+    impl Events {
+        pub fn new() -> Events {
+            let event = |_| unsafe { CreateEventW(null(), 0, 0, null()) as usize };
+            Events(std::array::from_fn(event))
+        }
+
+        pub fn signal(&self) {
+            for event in self.0 {
+                unsafe { SetEvent(event as _) };
+            }
+        }
+
+        /// Sleeps until there is work. Shell code can leave hidden windows on
+        /// this thread, and they must keep answering or they would stall other
+        /// programs.
+        pub fn wait(&self, index: usize) {
+            let handle = self.0[index] as _;
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(1, &handle, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            if result == WAIT_FAILED {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            pump();
         }
     }
+
+    impl Drop for Events {
+        fn drop(&mut self) {
+            for event in self.0 {
+                if event != 0 {
+                    unsafe { CloseHandle(event as _) };
+                }
+            }
+        }
+    }
+
+    pub fn worker(shared: Arc<Shared>, index: usize) {
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            work_loop(&shared, index);
+            if com {
+                CoUninitialize();
+            }
+        }
+    }
+
+    pub fn pump() {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod os {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use super::{work_loop, Shared, WORKERS};
+
+    #[derive(Default)]
+    pub struct Events {
+        set: Mutex<[bool; WORKERS]>,
+        changed: Condvar,
+    }
+
+    impl Events {
+        pub fn new() -> Events {
+            Events::default()
+        }
+
+        pub fn signal(&self) {
+            *self.set.lock().unwrap_or_else(|e| e.into_inner()) = [true; WORKERS];
+            self.changed.notify_all();
+        }
+
+        /// Sleeps until there is work.
+        pub fn wait(&self, index: usize) {
+            let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+            while !std::mem::take(&mut set[index]) {
+                set = self.changed.wait(set).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    pub fn worker(shared: Arc<Shared>, index: usize) {
+        // On Linux this is about the calling thread only.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+        }
+        work_loop(&shared, index);
+    }
+
+    pub fn pump() {}
 }
 
 struct Finished<B> {
@@ -200,11 +267,10 @@ impl<B> Images<B> {
         wake: impl Fn() + Send + Sync + 'static,
         load: impl Fn(&ImageKey, &Path) -> Option<Pixels> + Send + Sync + 'static,
     ) -> Self {
-        let event = |_| unsafe { CreateEventW(null(), 0, 0, null()) as usize };
         Images {
             shared: Arc::new(Shared {
                 work: Mutex::new(Work::default()),
-                events: std::array::from_fn(event),
+                events: Events::new(),
                 wake: Box::new(wake),
                 load: Box::new(load),
             }),
@@ -266,6 +332,9 @@ impl<B> Images<B> {
             let (shared, index) = (self.shared.clone(), self.workers);
             let name = "images".to_string();
             let thread = std::thread::Builder::new().name(name);
+            // Room for deeply nested SVG pictures; only what is used costs memory.
+            #[cfg(not(windows))]
+            let thread = thread.stack_size(crate::pictures::STACK);
             if thread.spawn(move || worker(shared, index)).is_err() {
                 break;
             }
@@ -295,7 +364,7 @@ impl<B> Images<B> {
         if let Some(job) = dropped {
             self.unqueue(&job.key);
         }
-        self.shared.signal();
+        self.shared.events.signal();
     }
 
     /// Lets a dropped request be asked for again.
@@ -380,7 +449,7 @@ impl<B> Drop for Images<B> {
             work.stop = true;
             work.queue.clear();
         }
-        self.shared.signal();
+        self.shared.events.signal();
     }
 }
 

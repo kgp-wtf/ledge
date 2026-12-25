@@ -379,6 +379,14 @@ pub fn new_file(folder: &Path) -> io::Result<PathBuf> {
 
 // ---- system preferences ----------------------------------------------------
 
+/// Runs file actions away from the window's thread, as Windows wants it.
+pub fn on_thread<R>(f: impl FnOnce() -> R) -> R {
+    unsafe { CoInitializeEx(null(), 2) };
+    let result = f();
+    unsafe { CoUninitialize() };
+    result
+}
+
 pub fn system_dark() -> bool {
     is_dark("AppsUseLightTheme")
 }

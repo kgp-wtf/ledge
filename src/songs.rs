@@ -1,18 +1,10 @@
-//! What Windows knows about songs: title, artist, album, track and length.
+//! What is known about songs: title, artist, album, track and length.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{GUID, PCWSTR};
-use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PropVariantToUInt64WithDefault};
-use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-};
-use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_BESTEFFORT, PROPERTYKEY};
-
-use crate::com::shell_path;
 use crate::model::{sort_key, Entry};
 
 #[derive(Default, PartialEq, Debug)]
@@ -88,20 +80,17 @@ pub fn read_all(files: Vec<Stamp>, stop: &AtomicBool, batch: &(dyn Fn(Vec<Found>
     let ready = Mutex::new((Vec::new(), Instant::now()));
     std::thread::scope(|s| {
         for _ in 0..files.len().min(3) {
-            s.spawn(|| unsafe {
-                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            s.spawn(|| {
+                let _ready = os::Thread::start();
                 while let Some(file) = files.get(next.fetch_add(1, Relaxed)).filter(|_| !stop.load(Relaxed)) {
                     // Unreadable files count as known, so they aren't tried again and again.
-                    let song = Arc::new(read(&file.0).unwrap_or_default());
+                    let song = Arc::new(os::read(&file.0).unwrap_or_default());
                     let Ok(mut ready) = ready.lock() else { break };
                     ready.0.push((file.clone(), song));
                     if ready.1.elapsed() > Duration::from_millis(150) {
                         batch(std::mem::take(&mut ready.0));
                         ready.1 = Instant::now();
                     }
-                }
-                if com {
-                    CoUninitialize();
                 }
             });
         }
@@ -113,50 +102,254 @@ pub fn read_all(files: Vec<Stamp>, stop: &AtomicBool, batch: &(dyn Fn(Vec<Found>
     }
 }
 
-const MUSIC: GUID = GUID::from_u128(0x56a3372e_ce9c_11d2_9f0e_006097c686f6);
-const TITLE: PROPERTYKEY = key(GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9), 2);
-const ARTIST: PROPERTYKEY = key(MUSIC, 2);
-const ALBUM: PROPERTYKEY = key(MUSIC, 4);
-const TRACK: PROPERTYKEY = key(MUSIC, 7);
-const LENGTH: PROPERTYKEY = key(GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03), 3);
-
-const fn key(fmtid: GUID, pid: u32) -> PROPERTYKEY {
-    PROPERTYKEY { fmtid, pid }
+/// Files can hold anything; one line is enough here.
+fn one_line(text: &str) -> String {
+    let all: String = text.chars().take(300).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    all.trim().to_string()
 }
 
-/// COM must be ready on this thread.
-fn read(path: &Path) -> Option<Song> {
-    if !path.is_absolute() {
-        return None;
+/// Windows reads the files itself.
+#[cfg(windows)]
+mod os {
+    use std::path::Path;
+
+    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PropVariantToUInt64WithDefault};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_BESTEFFORT, PROPERTYKEY};
+
+    use super::{one_line, Song};
+    use crate::com::shell_path;
+
+    /// COM for the current thread while this lives.
+    pub struct Thread(bool);
+
+    impl Thread {
+        pub fn start() -> Thread {
+            Thread(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok())
+        }
     }
-    let wide = shell_path(path);
-    unsafe {
-        let store: IPropertyStore =
-            SHGetPropertyStoreFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>, GPS_BESTEFFORT).ok()?;
-        let text = |key: &PROPERTYKEY| {
-            let Ok(value) = store.GetValue(key) else { return String::new() };
-            if value.is_empty() {
-                return String::new();
+
+    impl Drop for Thread {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
             }
-            let Ok(text) = PropVariantToStringAlloc(&value) else { return String::new() };
-            let all = String::from_utf16_lossy(text.as_wide());
-            CoTaskMemFree(Some(text.0 as _));
-            // Files can hold anything; one line is enough here.
-            let all: String = all.chars().take(300).map(|c| if c.is_control() { ' ' } else { c }).collect();
-            all.trim().to_string()
+        }
+    }
+
+    const MUSIC: GUID = GUID::from_u128(0x56a3372e_ce9c_11d2_9f0e_006097c686f6);
+    const TITLE: PROPERTYKEY = key(GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9), 2);
+    const ARTIST: PROPERTYKEY = key(MUSIC, 2);
+    const ALBUM: PROPERTYKEY = key(MUSIC, 4);
+    const TRACK: PROPERTYKEY = key(MUSIC, 7);
+    const LENGTH: PROPERTYKEY = key(GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03), 3);
+
+    const fn key(fmtid: GUID, pid: u32) -> PROPERTYKEY {
+        PROPERTYKEY { fmtid, pid }
+    }
+
+    /// COM must be ready on this thread.
+    pub fn read(path: &Path) -> Option<Song> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let wide = shell_path(path);
+        unsafe {
+            let store: IPropertyStore =
+                SHGetPropertyStoreFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>, GPS_BESTEFFORT).ok()?;
+            let text = |key: &PROPERTYKEY| {
+                let Ok(value) = store.GetValue(key) else { return String::new() };
+                if value.is_empty() {
+                    return String::new();
+                }
+                let Ok(text) = PropVariantToStringAlloc(&value) else { return String::new() };
+                let all = String::from_utf16_lossy(text.as_wide());
+                CoTaskMemFree(Some(text.0 as _));
+                one_line(&all)
+            };
+            let number = |key: &PROPERTYKEY| store.GetValue(key).map_or(0, |v| PropVariantToUInt64WithDefault(&v, 0));
+            let seconds = number(&LENGTH) / 10_000_000; // from 100 ns, without the rest like Explorer
+            Some(Song::new(
+                number(&TRACK).min(99_999) as u32,
+                seconds.min(u32::MAX as u64) as u32,
+                text(&TITLE),
+                text(&ARTIST),
+                text(&ALBUM),
+            ))
+        }
+    }
+}
+
+/// The tags in the files themselves.
+#[cfg(not(windows))]
+mod os {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::path::Path;
+
+    use lofty::config::{apply_global_options, GlobalOptions, ParseOptions};
+    use lofty::file::{AudioFile, FileType, TaggedFileExt};
+    use lofty::probe::Probe;
+    use lofty::tag::{ItemKey, Tag};
+
+    use super::{one_line, Song};
+
+    pub struct Thread;
+
+    impl Thread {
+        pub fn start() -> Thread {
+            // For each piece of a tag, on this thread. Covers are skipped anyway.
+            apply_global_options(GlobalOptions::new().allocation_limit(4 << 20));
+            Thread
+        }
+    }
+
+    pub fn read(path: &Path) -> Option<Song> {
+        // Broken files are only errors, but a mistake in the reader must not end the app.
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut file = BufReader::new(crate::pictures::open(path)?);
+            asf(&mut file).or_else(|| {
+                file.rewind().ok()?;
+                tags(file, path)
+            })
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn tags(file: BufReader<std::fs::File>, path: &Path) -> Option<Song> {
+        let probe = Probe::new(file).options(ParseOptions::new().read_cover_art(false)).guess_file_type().ok()?;
+        let probe = match probe.file_type() {
+            Some(_) => probe,
+            None => probe.set_file_type(FileType::from_path(path)?),
         };
-        let number = |key: &PROPERTYKEY| store.GetValue(key).map_or(0, |v| PropVariantToUInt64WithDefault(&v, 0));
-        let seconds = number(&LENGTH) / 10_000_000; // from 100 ns, without the rest like Explorer
+        let file = probe.read().ok()?;
+        // A file can have several kinds of tags; the usual one for it counts first.
+        let main = file.primary_tag();
+        let all = || main.into_iter().chain(file.tags());
+        let text = |key: ItemKey| {
+            let read = |tag: &Tag| one_line(&tag.get_strings(key).collect::<Vec<_>>().join("; "));
+            all().map(read).find(|text| !text.is_empty()).unwrap_or_default()
+        };
+        let mut artist = text(ItemKey::TrackArtist);
+        if artist.is_empty() {
+            artist = text(ItemKey::AlbumArtist);
+        }
         Some(Song::new(
-            number(&TRACK).min(99_999) as u32,
-            seconds.min(u32::MAX as u64) as u32,
-            text(&TITLE),
-            text(&ARTIST),
-            text(&ALBUM),
+            number(&text(ItemKey::TrackNumber)),
+            file.properties().duration().as_secs().min(u32::MAX as u64) as u32,
+            text(ItemKey::TrackTitle),
+            artist,
+            text(ItemKey::AlbumTitle),
         ))
     }
-}
 
+    /// "7" or "7/12".
+    fn number(text: &str) -> u32 {
+        let digits = text.trim_start();
+        let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+        digits[..end].parse().unwrap_or(0).min(99_999)
+    }
+
+    // The parts of a WMA file, named by GUIDs.
+    const HEADER: u128 = 0x3026b275_8e66cf11_a6d900aa_0062ce6c;
+    const ABOUT: u128 = 0xa1dcab8c_47a9cf11_8ee400c0_0c205365;
+    const TEXTS: u128 = 0x3326b275_8e66cf11_a6d900aa_0062ce6c;
+    const MORE: u128 = 0x40a4d0d2_07e3d211_97f000a0_c95ea850;
+
+    /// `None` if it isn't a WMA file.
+    fn asf(file: &mut (impl Read + Seek)) -> Option<Song> {
+        let mut head = [0; 30];
+        file.read_exact(&mut head).ok()?;
+        if u128::from_be_bytes(head[..16].try_into().ok()?) != HEADER {
+            return None;
+        }
+        let (mut track, mut seconds) = (0, 0);
+        let [mut title, mut artist, mut album] = [const { String::new() }; 3];
+        for _ in 0..u32::from_le_bytes(head[24..28].try_into().ok()?).min(100) {
+            let mut head = [0; 24];
+            if file.read_exact(&mut head).is_err() {
+                break;
+            }
+            let id = u128::from_be_bytes(head[..16].try_into().ok()?);
+            let Some(size) = u64::from_le_bytes(head[16..].try_into().ok()?).checked_sub(24) else { break };
+            if !matches!(id, ABOUT | TEXTS | MORE) || size > 4 << 20 {
+                if i64::try_from(size).is_err() || file.seek(SeekFrom::Current(size as i64)).is_err() {
+                    break;
+                }
+                continue;
+            }
+            let mut data = Vec::new();
+            if file.by_ref().take(size).read_to_end(&mut data).is_err() {
+                break;
+            }
+            let mut at = Fields(&data);
+            match id {
+                ABOUT => {
+                    // The time to play includes the time to fill the buffer.
+                    if let (Some(play), Some(fill)) = (at.long(40), at.long(56)) {
+                        seconds = (play / 10_000_000).saturating_sub(fill / 1000).min(u32::MAX as u64) as u32;
+                    }
+                }
+                TEXTS => {
+                    let sizes = [at.short(), at.short(), at.short(), at.short(), at.short()];
+                    title = at.text(sizes[0].unwrap_or(0));
+                    artist = at.text(sizes[1].unwrap_or(0));
+                }
+                _ => {
+                    for _ in 0..at.short().unwrap_or(0) {
+                        let Some(size) = at.short() else { break };
+                        let name = at.text(size);
+                        let (Some(kind), Some(size)) = (at.short(), at.short()) else { break };
+                        let Some(value) = at.take(size as usize) else { break };
+                        let words = Fields(value).text(size);
+                        match &*name {
+                            "WM/AlbumTitle" if kind == 0 => album = words,
+                            "WM/TrackNumber" if kind == 0 => track = number(&words),
+                            "WM/TrackNumber" => track = Fields(value).short().unwrap_or(0) as u32,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Some(Song::new(track, seconds, title, artist, album))
+    }
+
+    /// Values one after the other.
+    struct Fields<'a>(&'a [u8]);
+
+    impl<'a> Fields<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let (part, rest) = self.0.split_at_checked(n)?;
+            self.0 = rest;
+            Some(part)
+        }
+
+        fn short(&mut self) -> Option<u16> {
+            Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+        }
+
+        fn long(&self, at: usize) -> Option<u64> {
+            Some(u64::from_le_bytes(self.0.get(at..at + 8)?.try_into().ok()?))
+        }
+
+        /// UTF-16, usually with a zero at the end.
+        fn text(&mut self, bytes: u16) -> String {
+            let units: Vec<u16> = self
+                .take(bytes as usize)
+                .unwrap_or_default()
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            one_line(&String::from_utf16_lossy(&units))
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
