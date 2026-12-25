@@ -52,7 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// Nul-terminated text the shell can parse: it accepts neither the \\?\ prefix
 /// nor forward slashes.
-fn shell_path(path: &Path) -> Vec<u16> {
+pub fn shell_path(path: &Path) -> Vec<u16> {
     const LONG: [u16; 4] = [92, 92, 63, 92];
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.starts_with(&LONG) {

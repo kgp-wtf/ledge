@@ -485,23 +485,17 @@ impl App {
     }
 
     fn paint_header(&mut self, g: &Gfx, p: &Palette, card: Rect) {
-        let (sort, down) = (self.settings.sort, self.settings.descending);
+        let (sort, down) = self.sort_of(self.active);
         let results = self.tab().results;
         for (key, x, w) in self.columns() {
             let hit = Hit::Header(key);
             let r = Rect::new(x, card.y, w, HEADER);
             let glow = if key == SortKey::Name { r.inset_xy(5.0, 4.0) } else { r.inset_xy(2.0, 4.0) };
             self.glow(g, p, glow, 7.0, &hit);
-            let label = match key {
-                SortKey::Name => "Name",
-                SortKey::Modified => "Modified",
-                SortKey::Type if results => "Folder",
-                SortKey::Type => "Type",
-                SortKey::Size => "Size",
-            };
+            let label = if key == SortKey::Type && results { "Folder" } else { key.label() };
             let color = if key == sort { p.text } else { p.dim };
             let pad = if key == SortKey::Name { 50.0 } else { 10.0 };
-            let align = if key == SortKey::Size { Align::Right } else { Align::Left };
+            let align = if key.is_number() { Align::Right } else { Align::Left };
             let text = Rect::new(x + pad, card.y, w - pad - 10.0, HEADER);
             g.text(label, text, Font::Small, color, align);
             if key == sort {
@@ -513,13 +507,10 @@ impl App {
             self.add_hit(r, hit);
         }
         for (key, x, _) in self.columns() {
-            let i = match key {
-                SortKey::Modified => 0,
-                SortKey::Type => 1,
-                SortKey::Size => 2,
-                SortKey::Name => continue,
-            };
-            let hit = Hit::Resize(i);
+            if key == SortKey::Name {
+                continue;
+            }
+            let hit = Hit::Resize(key);
             let over = self.hovers.get(&hit);
             let line = Rect::new(x - 0.5, card.y + 10.0, 1.0 + over, HEADER - 20.0);
             g.fill(line, 0.0, p.line.mix(p.accent, over));
@@ -533,12 +524,12 @@ impl App {
         let index = self.tab().shown[row];
         let label = self.label_of(active, index);
         let hit = Hit::Row(row);
-        let (name, dir, hidden, selected, size, modified, ext, folder, cloud) = {
+        let (name, dir, hidden, selected, size, modified, ext, folder, cloud, song) = {
             let t = self.tab();
             let e = &t.entries[index];
             let name = e.wide().clone();
             let selected = t.selected.contains(&name);
-            (name, e.is_dir(), e.is_hidden(), selected, e.size, e.modified, e.extension(), e.folder_part(), e.is_cloud_only())
+            (name, e.is_dir(), e.is_hidden(), selected, e.size, e.modified, e.extension(), e.folder_part(), e.is_cloud_only(), e.song.clone())
         };
         self.selects.set(name.clone(), selected);
         let pick = self.selects.get(&name);
@@ -580,7 +571,7 @@ impl App {
             let icon = Rect::new(cell.x + 18.0, cell.y + (cell.h - 20.0) / 2.0, 20.0, 20.0);
             self.paint_icon(g, p, icon, &path, dir, &ext, modified, cloud, dimmed, over);
             for (key, x, w) in self.columns() {
-                let (value, r, align) = match key {
+                let value = match key {
                     SortKey::Name if renaming => {
                         self.paint_rename(g, p, Rect::new(x + 44.0, cell.y + 3.0, w - 54.0, cell.h - 6.0));
                         continue;
@@ -590,14 +581,26 @@ impl App {
                         g.text(&label, r, Font::Body, text, Align::Left);
                         continue;
                     }
-                    SortKey::Modified => (model::format_time(modified), Rect::new(x + 10.0, cell.y, w - 16.0, cell.h), Align::Left),
+                    SortKey::Modified => model::format_time(modified),
                     SortKey::Type if self.tab().results => {
-                        let here = if folder.is_empty() { "This folder".into() } else { folder.clone() };
-                        (here, Rect::new(x + 10.0, cell.y, w - 16.0, cell.h), Align::Left)
+                        if folder.is_empty() { "This folder".into() } else { folder.clone() }
                     }
-                    SortKey::Type => (self.kind(&ext, dir).label.clone(), Rect::new(x + 10.0, cell.y, w - 16.0, cell.h), Align::Left),
+                    SortKey::Type => self.kind(&ext, dir).label.clone(),
                     SortKey::Size if dir => continue,
-                    SortKey::Size => (model::format_size(size), Rect::new(x, cell.y, w - 10.0, cell.h), Align::Right),
+                    SortKey::Size => model::format_size(size),
+                    _ => match (&song, key) {
+                        (Some(s), SortKey::Track) if s.track > 0 => s.track.to_string(),
+                        (Some(s), SortKey::Title) => s.title.clone(),
+                        (Some(s), SortKey::Artist) => s.artist.clone(),
+                        (Some(s), SortKey::Album) => s.album.clone(),
+                        (Some(s), SortKey::Length) => s.length(),
+                        _ => continue,
+                    },
+                };
+                let (r, align) = if key.is_number() {
+                    (Rect::new(x, cell.y, w - 10.0, cell.h), Align::Right)
+                } else {
+                    (Rect::new(x + 10.0, cell.y, w - 16.0, cell.h), Align::Left)
                 };
                 g.text(&value, r, Font::Small, p.dim.alpha(p.dim.a * dimmed), align);
             }
@@ -913,13 +916,13 @@ impl App {
         if r.w > v.w {
             return;
         }
+        let glass = g.glass(r, 21.0, p);
         let part = shown < 1.0;
         if part {
             g.push_fade(shown, 0.0, 18.0 * (1.0 - shown), 0.96 + 0.04 * shown, r.center());
         }
         g.shadow(r, 21.0, 14.0, BLACK.alpha(if p.dark { 0.35 } else { 0.16 }));
-        g.fill(r, 21.0, p.menu);
-        g.stroke(r, 21.0, p.edge, 1.0);
+        g.pane(glass.as_ref(), r, 21.0, p);
         if on {
             self.add_hit(r, Hit::Shield);
         }
@@ -948,8 +951,7 @@ impl App {
         let w = 380.0f32.min(self.size.0 - 40.0);
         let r = Rect::new((self.size.0 - w) / 2.0, TITLE + TOOLBAR + 10.0, w, 52.0);
         g.shadow(r, 14.0, 14.0, BLACK.alpha(if p.dark { 0.35 } else { 0.16 }));
-        g.fill(r, 14.0, p.menu);
-        g.stroke(r, 14.0, p.edge, 1.0);
+        g.pane(g.glass(r, 14.0, p).as_ref(), r, 14.0, p);
         self.add_hit(r, Hit::Shield);
         g.text(&text, Rect::new(r.x + 16.0, r.y + 6.0, r.w - 116.0, 26.0), Font::Body, p.text, Align::Left);
         let done = format!("{}%", part / 10);
@@ -970,11 +972,12 @@ impl App {
         let w = (g.measure(&text, Font::Body) + 58.0).min(self.size.0 - 40.0);
         let below = if self.job.as_ref().is_some_and(|j| j.part.is_some()) { 60.0 } else { 0.0 };
         let r = Rect::new((self.size.0 - w) / 2.0, TITLE + TOOLBAR + 10.0 + below, w, 40.0);
+        let glass = g.glass(r, 14.0, p);
         if shown < 1.0 {
             g.push_fade(shown, 0.0, -12.0 * (1.0 - shown), 1.0, r.center());
         }
         g.shadow(r, 14.0, 14.0, BLACK.alpha(if p.dark { 0.35 } else { 0.16 }));
-        g.fill(r, 14.0, p.menu);
+        g.pane(glass.as_ref(), r, 14.0, p);
         let (glyph, c) = if problem { ("\u{E7BA}", p.danger) } else { ("\u{E73E}", p.accent) };
         g.stroke(r, 14.0, c.alpha(0.5), 1.0);
         g.text(glyph, Rect::new(r.x + 10.0, r.y, 28.0, r.h), Font::Icon, c, Align::Center);
@@ -988,12 +991,12 @@ impl App {
         let Some(menu) = self.menu.take() else { return };
         let t = self.menu_in.value();
         let r = menu.rect;
+        let glass = g.glass(r, 13.0, p);
         if t < 1.0 {
             g.push_fade(t, 0.0, -8.0 * (1.0 - t), 0.97 + 0.03 * t, (r.x, r.y));
         }
         g.shadow(r, 13.0, 18.0, BLACK.alpha(if p.dark { 0.40 } else { 0.20 }));
-        g.fill(r, 13.0, p.menu);
-        g.stroke(r, 13.0, p.edge, 1.0);
+        g.pane(glass.as_ref(), r, 13.0, p);
         self.add_hit(r, Hit::Shield);
         let mut y = r.y + 6.0;
         for (i, entry) in menu.items.iter().enumerate() {
@@ -1032,12 +1035,12 @@ impl App {
         let x = (over.x + over.w / 2.0 - w / 2.0).clamp(8.0, (self.size.0 - w - 8.0).max(8.0));
         let y = if over.bottom() + 36.0 < self.size.1 { over.bottom() + 6.0 } else { over.y - 34.0 };
         let r = Rect::new(x, y, w, 28.0);
+        let glass = g.glass(r, 9.0, p);
         if shown < 1.0 {
             g.push_fade(shown, 0.0, 4.0 * (1.0 - shown), 1.0, r.center());
         }
         g.shadow(r, 9.0, 8.0, BLACK.alpha(0.25));
-        g.fill(r, 9.0, p.menu);
-        g.stroke(r, 9.0, p.edge, 1.0);
+        g.pane(glass.as_ref(), r, 9.0, p);
         g.text(&text, r, Font::Small, p.text, Align::Center);
         if shown < 1.0 {
             g.pop_fade();

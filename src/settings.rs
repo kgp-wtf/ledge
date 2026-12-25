@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::group::GroupBy;
-use crate::model::SortKey;
+use crate::model::{SortKey, COLUMNS};
 
 const MAX_PINS: usize = 200;
 
@@ -31,6 +31,8 @@ pub struct Settings {
     pub updates: bool,
     pub sort: SortKey,
     pub descending: bool,
+    /// The same for folders that show the details of songs.
+    pub song_sort: Option<(SortKey, bool)>,
     /// Favorite folders, then favorite files.
     pub pins: Vec<PathBuf>,
     pub pin_files: Vec<PathBuf>,
@@ -38,12 +40,14 @@ pub struct Settings {
     pub groups: Vec<(PathBuf, GroupBy)>,
     /// Folders shown as a grid; the others are lists.
     pub grids: Vec<PathBuf>,
+    /// Folders with other columns than they would have by default.
+    pub shown: Vec<(PathBuf, Vec<SortKey>)>,
     /// Whether the sidebar shows the folders used most.
     pub quick: bool,
     /// The most tabs in a window; 0 for no limit.
     pub max_tabs: usize,
-    /// Widths: modified, type, size.
-    pub columns: [f32; 3],
+    /// Widths, in the order of `COLUMNS`.
+    pub columns: [f32; 8],
     /// x, y, width, height.
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
@@ -61,13 +65,15 @@ impl Default for Settings {
             updates: true,
             sort: SortKey::Name,
             descending: false,
+            song_sort: None,
             pins: Vec::new(),
             pin_files: Vec::new(),
             groups: Vec::new(),
             grids: Vec::new(),
+            shown: Vec::new(),
             quick: true,
             max_tabs: 8,
-            columns: [150.0, 160.0, 84.0],
+            columns: [44.0, 160.0, 130.0, 130.0, 66.0, 150.0, 160.0, 84.0],
             window: None,
             maximized: false,
         }
@@ -76,11 +82,16 @@ impl Default for Settings {
 
 const THEMES: [(&str, Theme); 3] =
     [("auto", Theme::Auto), ("dark", Theme::Dark), ("light", Theme::Light)];
-const SORTS: [(&str, SortKey); 4] = [
+const SORTS: [(&str, SortKey); 9] = [
     ("name", SortKey::Name),
     ("modified", SortKey::Modified),
     ("type", SortKey::Type),
     ("size", SortKey::Size),
+    ("track", SortKey::Track),
+    ("title", SortKey::Title),
+    ("artist", SortKey::Artist),
+    ("album", SortKey::Album),
+    ("length", SortKey::Length),
 ];
 const GROUPS: [(&str, GroupBy); 5] = [
     ("none", GroupBy::None),
@@ -108,7 +119,7 @@ impl Settings {
         }
     }
 
-    /// Favorites, groups and views stay as they are on disk: another window may have
+    /// Favorites, groups, columns and views stay as they are on disk: another window may have
     /// changed them.
     pub fn save(&self) {
         let mut s = self.clone();
@@ -119,9 +130,10 @@ impl Settings {
     /// Picks up what all windows share. True if anything was different.
     pub fn take_shared(&mut self) -> bool {
         let disk = Self::load();
-        let new = (disk.pins, disk.pin_files, disk.groups, disk.grids);
-        let same = (&self.pins, &self.pin_files, &self.groups, &self.grids) == (&new.0, &new.1, &new.2, &new.3);
-        (self.pins, self.pin_files, self.groups, self.grids) = new;
+        let new = (disk.pins, disk.pin_files, disk.groups, disk.grids, disk.shown);
+        let now = (&self.pins, &self.pin_files, &self.groups, &self.grids, &self.shown);
+        let same = now == (&new.0, &new.1, &new.2, &new.3, &new.4);
+        (self.pins, self.pin_files, self.groups, self.grids, self.shown) = new;
         !same
     }
 
@@ -143,10 +155,12 @@ impl Settings {
         fn name<T: PartialEq>(list: &[(&'static str, T)], value: T) -> &'static str {
             list.iter().find(|(_, v)| *v == value).map_or("", |(n, _)| *n)
         }
-        let [a, b, c] = self.columns;
+        // Older versions know only the last three.
+        let list = |w: &[f32]| w.iter().map(f32::to_string).collect::<Vec<_>>().join(",");
+        let (songs, plain) = self.columns.split_at(5);
         let mut out = format!(
             "show_extensions={}\nshow_hidden={}\nzoom={}\npreview={}\ntree={}\ntheme={}\nupdates={}\nquick={}\nmax_tabs={}\n\
-             sort={}\ndescending={}\ncolumns={a},{b},{c}\nmaximized={}\n",
+             sort={}\ndescending={}\ncolumns={}\nsong_columns={}\nmaximized={}\n",
             self.show_extensions,
             self.show_hidden,
             self.zoom,
@@ -158,8 +172,13 @@ impl Settings {
             self.max_tabs,
             name(&SORTS, self.sort),
             self.descending,
+            list(plain),
+            list(songs),
             self.maximized,
         );
+        if let Some((key, down)) = self.song_sort {
+            out += &format!("song_sort={} {}\n", name(&SORTS, key), if down { "down" } else { "up" });
+        }
         if let Some([x, y, w, h]) = self.window {
             out += &format!("window={x},{y},{w},{h}\n");
         }
@@ -174,6 +193,11 @@ impl Settings {
         }
         for (path, by) in &self.groups {
             out += &format!("group={} {}\n", name(&GROUPS, *by), escape(path.as_os_str()));
+        }
+        for (path, keys) in &self.shown {
+            let keys: Vec<_> = keys.iter().map(|k| name(&SORTS, *k)).collect();
+            let keys = if keys.is_empty() { "name".into() } else { keys.join(",") };
+            out += &format!("show_columns={keys} {}\n", escape(path.as_os_str()));
         }
         out
     }
@@ -208,15 +232,25 @@ impl Settings {
                     }
                 }
                 "sort" => {
-                    if let Some((_, v)) = SORTS.iter().find(|(n, _)| *n == value) {
+                    if let Some((_, v)) = SORTS.iter().find(|(n, v)| *n == value && !v.of_songs()) {
                         s.sort = *v;
                     }
                 }
-                "columns" => {
-                    if let Some(v) = numbers::<f32, 3>(value) {
-                        if v.iter().all(|w| w.is_finite()) {
-                            s.columns = v.map(|w| w.clamp(60.0, 400.0));
-                        }
+                "columns" => set_widths(&mut s.columns[5..], value),
+                "song_columns" => set_widths(&mut s.columns[..5], value),
+                "song_sort" => {
+                    let (key, way) = value.split_once(' ').unwrap_or((value, ""));
+                    let key = SORTS.iter().find(|(n, _)| *n == key);
+                    s.song_sort = key.map(|(_, v)| (*v, way == "down"));
+                }
+                "show_columns" => {
+                    let Some((keys, path)) = raw.split_once(' ') else { continue };
+                    let path = PathBuf::from(unescape(path));
+                    let wanted: Vec<&str> = keys.split(',').collect();
+                    let known = wanted.iter().all(|w| SORTS.iter().any(|(n, _)| n == w));
+                    if known && path.is_absolute() && s.shown.len() < MAX_PINS {
+                        let on = |c: &SortKey| SORTS.iter().any(|(n, k)| k == c && wanted.contains(n));
+                        s.shown.push((path, COLUMNS.into_iter().filter(on).collect()));
                     }
                 }
                 "window" => {
@@ -274,6 +308,15 @@ pub fn replace(path: &Path, text: &str) -> io::Result<()> {
 fn set_flag(target: &mut bool, value: &str) {
     if let Ok(v) = value.parse() {
         *target = v;
+    }
+}
+
+fn set_widths(target: &mut [f32], value: &str) {
+    let list: Option<Vec<f32>> = value.split(',').map(|v| v.trim().parse().ok().filter(|w: &f32| w.is_finite())).collect();
+    if let Some(list) = list.filter(|l| l.len() == target.len()) {
+        for (t, w) in target.iter_mut().zip(list) {
+            *t = w.clamp(40.0, 400.0);
+        }
     }
 }
 
@@ -352,7 +395,9 @@ mod tests {
                 "C:\\odd\u{85}\u{2028}name".into(),
                 broken.into(),
             ],
-            columns: [60.0, 123.45, 400.0],
+            columns: [40.0, 200.5, 60.0, 61.0, 62.0, 60.0, 123.45, 400.0],
+            song_sort: Some((SortKey::Album, true)),
+            shown: vec![(r"D:\a b\100%".into(), vec![SortKey::Artist, SortKey::Size]), (r"C:\".into(), vec![])],
             window: Some([-1200, 40, 900, 700]),
             maximized: true,
         }
@@ -369,8 +414,8 @@ mod tests {
         assert_eq!(Settings::load(), sample());
         // Another window's settings leave the favorites alone.
         Settings::default().save();
-        let Settings { pins, pin_files, groups, grids, .. } = sample();
-        assert_eq!(Settings::load(), Settings { pins, pin_files, groups, grids, ..Settings::default() });
+        let Settings { pins, pin_files, groups, grids, shown, .. } = sample();
+        assert_eq!(Settings::load(), Settings { pins, pin_files, groups, grids, shown, ..Settings::default() });
         Settings::default().save_all(); // replaces the existing file
         assert_eq!(Settings::load(), Settings::default());
         assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1);
@@ -381,14 +426,15 @@ mod tests {
     fn tolerates_junk() {
         for text in ["", "\0\0\0", "====", "zoom", "zoom=\nzoom=-5\nzoom=1e9", "theme=pink\nsort=",
             "columns=1,2\ncolumns=NaN,100,100\ncolumns=inf,1,1", "window=1,2,3\nwindow=a,b,c,d",
-            "window=-32000,-32000,900,700", "window=0,0,0,0", "pin=\npin=relative\\x\npin=%", "group=\ngroup=date\ngroup=date x\ngroup=pink C:\\a", "tree=yes", "grid=true"]
+            "window=-32000,-32000,900,700", "window=0,0,0,0", "pin=\npin=relative\\x\npin=%", "group=\ngroup=date\ngroup=date x\ngroup=pink C:\\a", "tree=yes", "grid=true",
+            "sort=artist\nsong_sort=nothing\nsong_sort=\nsong_columns=1,2,3\nshow_columns=pink C:\\a\nshow_columns=size a\nshow_columns=size"]
         {
             assert_eq!(Settings::parse(text), Settings::default(), "{text:?}");
         }
         let s = Settings::parse(
             "\u{FEFF}zoom = 5000 \r\nshow_hidden= true\r\njunk\r\ncolumns=1, 100 ,9999\r\npin=C:\\a\r\npin=C:\\a\r\n",
         );
-        assert_eq!((s.zoom, s.show_hidden, s.columns), (200, true, [60.0, 100.0, 400.0]));
+        assert_eq!((s.zoom, s.show_hidden, &s.columns[5..]), (200, true, &[40.0, 100.0, 400.0][..]));
         assert_eq!(s.pins, [PathBuf::from(r"C:\a")]);
         assert_eq!(Settings::parse("zoom=1").zoom, 64);
     }

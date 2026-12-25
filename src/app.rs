@@ -33,8 +33,9 @@ use crate::gfx::{Bitmap, Gfx, Rect};
 use crate::images::Images;
 use crate::input::{EditKey, TextInput};
 use crate::quick;
-use crate::model::{self, to_wide, Entry, Name, SortKey};
+use crate::model::{self, to_wide, Entry, Name, SortKey, COLUMNS};
 use crate::settings::{Settings, Theme};
+use crate::songs::{self, Found, Song};
 use crate::shell::{self, FileOp, Kind, Place};
 use crate::theme::Mood;
 use crate::archive::{self, Failure};
@@ -95,8 +96,8 @@ pub enum Hit {
     Row(usize),
     Blank,
     Header(SortKey),
-    /// Resizes column 0..3 (modified, type, size) from its left edge.
-    Resize(usize),
+    /// Resizes a column from its left edge.
+    Resize(SortKey),
     Thumb,
     Track,
     /// The heading of a group of files.
@@ -154,6 +155,10 @@ pub enum Cmd {
     CheckUpdates,
     SortMenu,
     GroupMenu,
+    ColumnMenu,
+    /// Shows or hides a column in the open folder.
+    Column(SortKey),
+    DefaultColumns,
     Compress,
     Extract,
     /// Stops making or opening a ZIP file.
@@ -221,6 +226,8 @@ enum Event {
     },
     Found { tab: u64, generation: u64, entries: Vec<Entry> },
     SearchDone { tab: u64, generation: u64 },
+    /// Details of songs, and whether that reading is done.
+    Songs { reading: u64, found: Vec<Found>, done: bool },
     /// `clipboard` is the state to clear after moving cut files, `gone` what no longer exists.
     OpDone { result: Result<bool, String>, clipboard: Option<u32>, gone: HashSet<PathBuf>, undo: Option<Undo> },
     /// `left` is what still could not be undone.
@@ -307,6 +314,9 @@ pub struct Tab {
     pub w: Spring,
     generation: u64,
     watcher: Option<Watcher>,
+    /// The columns wanted here, whether or not there is room for them.
+    pub cols: Vec<SortKey>,
+    reading: Option<Reading>,
 }
 
 impl Tab {
@@ -333,6 +343,10 @@ impl Tab {
     fn row_of(&self, name: &Name) -> Option<usize> {
         self.shown.iter().position(|&i| self.entries[i].wide() == name)
     }
+    /// Not before the folder is known, nor for search results.
+    fn can_choose_columns(&self) -> bool {
+        !self.is_pc() && !self.results && !(self.loading.is_some() && self.watcher.is_none())
+    }
     fn stop_search(&mut self) {
         if let Some(cancel) = self.searching.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -343,6 +357,18 @@ impl Tab {
 impl Drop for Tab {
     fn drop(&mut self) {
         self.stop_search();
+    }
+}
+
+/// Song details being read; stops when dropped.
+struct Reading {
+    id: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -414,6 +440,8 @@ struct Press {
     collapse: Option<(Name, bool)>,
     /// Scroll thumb: where on the thumb it was grabbed.
     grab: f32,
+    /// Column edge: the columns on screen, so that none comes back during the drag.
+    cols: Vec<SortKey>,
 }
 
 /// Rubber-band selection, in list content coordinates.
@@ -543,6 +571,8 @@ pub struct App {
     pub active: usize,
     pub side: Vec<SideItem>,
     quick: Vec<PathBuf>,
+    /// Songs read so far, with the size and time they had.
+    songs: HashMap<PathBuf, (u64, u64, Arc<Song>)>,
     places: Vec<Place>,
     drives: Vec<Entry>,
     kinds: HashMap<(String, bool), Rc<Kind>>,
@@ -919,6 +949,7 @@ impl App {
             tab_scroll: Spring::new(0.0),
             fold: (0, Spring::new(0.0)),
             quick: Vec::new(),
+            songs: HashMap::new(),
             tab_seen: 0,
             fading_images: false,
             animating: false,
@@ -1055,18 +1086,13 @@ impl App {
     /// Visible columns as (key, left edge, width); the name takes the rest.
     pub fn columns(&self) -> Vec<(SortKey, f32, f32)> {
         let view = self.geometry().view;
-        let [modified, kind, size] = self.settings.columns;
         let mut right = view.right() - 14.0;
         let mut out = Vec::new();
-        let mut add = |key, w: f32, need: f32| {
-            if view.w > need {
-                right -= w;
-                out.push((key, right, w));
-            }
-        };
-        add(SortKey::Size, size, 300.0);
-        add(SortKey::Type, kind, size + modified + kind + 200.0);
-        add(SortKey::Modified, modified, size + modified + 200.0);
+        let held = self.press.as_ref().map(|p| &p.cols).filter(|c| !c.is_empty());
+        for (key, w) in fitting(held.unwrap_or(&self.tab().cols), &self.settings.columns, view.w - 14.0).into_iter().rev() {
+            right -= w;
+            out.push((key, right, w));
+        }
         out.push((SortKey::Name, view.x, right - view.x));
         out
     }
@@ -1523,11 +1549,13 @@ impl App {
                     self.scroll_to(at * self.max_scroll(), true);
                 }
             }
-            Some(Hit::Resize(i)) => {
-                let key = [SortKey::Modified, SortKey::Type, SortKey::Size][i];
-                if let Some(c) = self.columns().iter().find(|c| c.0 == key) {
-                    let w = (c.1 + c.2 - p.0).clamp(60.0, 400.0);
-                    self.settings.columns[i] = w;
+            Some(Hit::Resize(key)) => {
+                let all = self.columns();
+                let name = all.last().map_or(0.0, |c| c.2);
+                if let (Some(c), Some(i)) = (all.iter().find(|c| c.0 == key), key.column()) {
+                    // No wider than leaves room for the name, or a column would drop out.
+                    let most = (c.2 + name - NAME_ROOM).clamp(c.2, c.2.max(400.0));
+                    self.settings.columns[i] = (c.1 + c.2 - p.0).clamp(40.0, most);
                     self.redraw();
                 }
             }
@@ -1554,7 +1582,10 @@ impl App {
         if self.rename.is_some() && hit != Some(Hit::Field(RENAME)) {
             self.finish_rename(true);
         }
-        let mut press = Press { hit: hit.clone(), at: p, collapse: None, grab: 0.0 };
+        let mut press = Press { hit: hit.clone(), at: p, collapse: None, grab: 0.0, cols: Vec::new() };
+        if matches!(hit, Some(Hit::Resize(_))) {
+            press.cols = self.columns().iter().map(|c| c.0).filter(|k| *k != SortKey::Name).collect();
+        }
         let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
         match &hit {
             Some(Hit::Row(row)) => {
@@ -2228,6 +2259,15 @@ impl App {
     fn choose(&mut self, index: usize) {
         let Some(menu) = &self.menu else { return };
         let Some(&MenuItem::Item { cmd, on: true, .. }) = menu.items.get(index) else { return };
+        if matches!(cmd, Cmd::Column(_) | Cmd::DefaultColumns) {
+            // Stays open, to choose several.
+            self.command(cmd);
+            let items = self.column_items();
+            if let Some(menu) = &mut self.menu {
+                menu.items = items;
+            }
+            return;
+        }
         let menu = self.menu.take();
         let target = menu.and_then(|m| m.target);
         match (cmd, target) {
@@ -2292,9 +2332,24 @@ impl App {
                 ];
                 self.open_menu(items, p, None);
             }
+            Some(Hit::Header(_) | Hit::Resize(_)) if self.tab().can_choose_columns() => {
+                let items = self.column_items();
+                self.open_menu(items, p, None);
+            }
             Some(Hit::Row(_) | Hit::Blank) => self.file_menu(p),
             _ => {}
         }
+    }
+
+    fn column_items(&self) -> Vec<MenuItem> {
+        let t = self.tab();
+        let label = |key: SortKey| if key == SortKey::Track { "Track number" } else { key.label() };
+        let one = |&key: &SortKey| checked(item("", label(key), "", Cmd::Column(key)), t.cols.contains(&key));
+        let mut items: Vec<_> = COLUMNS.iter().map(one).collect();
+        items.push(MenuItem::Line);
+        let own = self.settings.shown.iter().any(|(p, _)| same_path(p, &t.path));
+        items.push(enabled(item("\u{E777}", "Default columns", "", Cmd::DefaultColumns), own));
+        items
     }
 
     fn file_menu(&mut self, p: (f32, f32)) {
@@ -2362,7 +2417,7 @@ impl App {
             checked(item("", "Quick access", "", Cmd::QuickAccess), s.quick),
             MenuItem::Line,
         ];
-        let sort = SORTS.iter().find(|(k, _)| *k == s.sort).map_or("", |(_, l)| l);
+        let sort = sort_label(self.sort_of(self.active).0);
         let theme = THEMES.iter().find(|(t, _)| *t == s.theme).map_or("", |(_, l)| l);
         let limit = if s.max_tabs == 0 { "No limit".into() } else { s.max_tabs.to_string() };
         items.push(item("\u{E8CB}", &format!("Sort by: {sort}\u{2026}"), "", Cmd::SortMenu));
@@ -2370,6 +2425,8 @@ impl App {
         let by = GROUPS.iter().find(|(g, _)| *g == by).map_or("", |(_, l)| l);
         let group = item("\u{E8FD}", &format!("Group by: {by}\u{2026}"), "", Cmd::GroupMenu);
         items.push(enabled(group, !self.tab().is_pc()));
+        let columns = item("\u{E90D}", "Columns\u{2026}", "", Cmd::ColumnMenu);
+        items.push(enabled(columns, self.geometry().list && self.tab().can_choose_columns()));
         items.push(item("\u{E790}", &format!("Theme: {theme}\u{2026}"), "", Cmd::ThemeMenu));
         items.push(item("\u{E8A9}", &format!("Tab limit: {limit}\u{2026}"), "", Cmd::LimitMenu));
         items.push(MenuItem::Line);
@@ -2383,7 +2440,13 @@ impl App {
     fn choice_menu(&mut self, cmd: Cmd) {
         let s = &self.settings;
         let items = match cmd {
-            Cmd::SortMenu => SORTS.iter().map(|&(k, l)| checked(item("", l, "", Cmd::Sort(k)), s.sort == k)).collect(),
+            Cmd::SortMenu => {
+                let now = self.sort_of(self.active).0;
+                let songs = self.tab().cols.iter().copied().filter(|k| k.of_songs());
+                let all = SORTS.into_iter().chain(songs);
+                all.map(|k| checked(item("", sort_label(k), "", Cmd::Sort(k)), k == now)).collect()
+            }
+            Cmd::ColumnMenu => self.column_items(),
             Cmd::GroupMenu => {
                 let by = self.group_of(&self.tab().path);
                 GROUPS.iter().map(|&(g, l)| checked(item("", l, "", Cmd::GroupBy(g)), by == g)).collect()
@@ -2513,15 +2576,18 @@ impl App {
                 self.apply_theme();
             }
             Cmd::Sort(key) => {
+                let (now, down) = self.sort_of(self.active);
+                let down = now == key && !down;
+                let songs = self.tab().cols.iter().any(|c| c.of_songs());
                 let s = &mut self.settings;
-                s.descending = s.sort == key && !s.descending;
-                s.sort = key;
+                if songs {
+                    s.song_sort = Some((key, down));
+                } else {
+                    (s.sort, s.descending) = (key, down);
+                }
                 s.save();
-                let (key, down) = (s.sort, s.descending);
                 for i in 0..self.tabs.len() {
-                    if !self.tabs[i].is_pc() {
-                        self.keep_focus(i, |t| model::sort(&mut t.entries, key, down));
-                    }
+                    self.sort_tab(i);
                 }
                 self.enter = Tween::start(0.18);
                 self.enter_from = (0.0, 6.0);
@@ -2658,7 +2724,7 @@ impl App {
                     self.say("Windows didn't allow that change.", true);
                 }
             }
-            Cmd::SortMenu | Cmd::GroupMenu | Cmd::ThemeMenu | Cmd::LimitMenu => self.choice_menu(cmd),
+            Cmd::SortMenu | Cmd::GroupMenu | Cmd::ColumnMenu | Cmd::ThemeMenu | Cmd::LimitMenu => self.choice_menu(cmd),
             Cmd::GroupBy(by) if !pc => {
                 let s = &mut self.settings;
                 s.take_shared();
@@ -2676,6 +2742,29 @@ impl App {
                 self.scroll_to(0.0, true);
                 self.enter = Tween::start(0.18);
                 self.enter_from = (0.0, 6.0);
+            }
+            Cmd::Column(_) | Cmd::DefaultColumns if self.tab().can_choose_columns() => {
+                let mut cols = self.tab().cols.clone();
+                if let Cmd::Column(key) = cmd {
+                    let on = |c: &SortKey| cols.contains(c) != (*c == key);
+                    cols = COLUMNS.into_iter().filter(on).collect();
+                }
+                let usual = usual_columns(&self.tab().entries);
+                let s = &mut self.settings;
+                s.take_shared();
+                s.shown.retain(|(p, _)| !same_path(p, &here));
+                if cmd != Cmd::DefaultColumns && cols != usual {
+                    s.shown.insert(0, (here.clone(), cols));
+                    s.shown.truncate(200);
+                }
+                s.save_all();
+                for i in 0..self.tabs.len() {
+                    if same_path(&self.tabs[i].path, &here) {
+                        self.keep_focus(i, |_| ());
+                        self.read_songs(i);
+                        self.sort_tab(i);
+                    }
+                }
             }
             Cmd::OpenGroups(open) => {
                 let all = self.tab().groups.iter().map(|g| g.label.clone()).collect();
@@ -2992,6 +3081,8 @@ impl App {
             w: Spring::new(0.0),
             generation: 0,
             watcher: None,
+            cols: COLUMNS[5..].to_vec(),
+            reading: None,
         });
         self.switch_to(at);
         self.layout_tabs(false);
@@ -3161,6 +3252,44 @@ impl App {
                 }
                 self.redraw();
             }
+            Event::Songs { reading, found, done } => {
+                // Forgets songs of folders no longer open once there are many.
+                let open = |t: &Tab| t.entries.iter().filter(|e| e.song.is_some()).count();
+                if self.songs.len() > 50_000 && self.songs.len() > 2 * self.tabs.iter().map(open).sum::<usize>() {
+                    self.songs.clear();
+                    for t in &self.tabs {
+                        for e in &t.entries {
+                            if let Some(song) = e.song.as_ref().filter(|s| !s.is_blank()) {
+                                self.songs.insert(t.path.join(e.name()), (e.size, e.modified, song.clone()));
+                            }
+                        }
+                    }
+                }
+                let at = self.tabs.iter().position(|t| t.reading.as_ref().is_some_and(|r| r.id == reading));
+                if let Some(at) = at {
+                    let t = &mut self.tabs[at];
+                    let new: HashMap<Name, &Found> =
+                        found.iter().filter_map(|f| Some((to_wide(f.0 .0.file_name()?).into(), f))).collect();
+                    for e in t.entries.iter_mut() {
+                        if let Some(((_, size, modified), song)) = new.get(e.wide()) {
+                            if (e.size, e.modified) == (*size, *modified) {
+                                e.song = Some(song.clone());
+                            }
+                        }
+                    }
+                    if done {
+                        t.reading = None;
+                        // Only now, so that rows don't jump about meanwhile.
+                        if self.sort_of(at).0.of_songs() {
+                            self.sort_tab(at);
+                        }
+                    }
+                    self.redraw();
+                }
+                // Blank ones may only have been busy, so they are tried again next time.
+                let found = found.into_iter().filter(|(_, song)| !song.is_blank());
+                self.songs.extend(found.map(|((path, size, modified), song)| (path, (size, modified, song))));
+            }
             Event::Undone { result, left } => {
                 self.ops_running = self.ops_running.saturating_sub(1);
                 self.undo.extend(left);
@@ -3257,6 +3386,7 @@ impl App {
                 let text = model::plain(&error);
                 if nav == Nav::Refresh || first {
                     let tab = &mut self.tabs[at];
+                    tab.reading = None;
                     tab.error = Some(text);
                     tab.entries.clear();
                     tab.path = path;
@@ -3268,7 +3398,8 @@ impl App {
                 return;
             }
         };
-        let now = (self.settings.sort, self.settings.descending);
+        self.recall_songs(&path, &mut entries);
+        let now = self.sort_in(&self.columns_for(&path, false, &entries));
         if now != sort && !path.as_os_str().is_empty() {
             model::sort(&mut entries, now.0, now.1);
         }
@@ -3327,6 +3458,13 @@ impl App {
             self.images.forget();
         }
         self.rebuild(at);
+        self.read_songs(at);
+        let choosing = |i: &MenuItem| matches!(i, MenuItem::Item { cmd: Cmd::Column(_), .. });
+        if at == self.active && self.menu.as_ref().is_some_and(|m| m.items.iter().any(choosing)) {
+            // It is about the folder that was open.
+            let items = self.column_items();
+            self.menu = self.menu.take().filter(|_| same).map(|m| Menu { items, ..m });
+        }
         if at == self.active && !same {
             unsafe { SetTimer(self.hwnd, TIMER_VISIT, 3000, None) };
         }
@@ -3462,6 +3600,71 @@ impl App {
         chosen.unwrap_or_else(|| if downloads() { GroupBy::Date } else { GroupBy::None })
     }
 
+    /// The columns wanted in a folder.
+    fn columns_for(&self, path: &Path, results: bool, entries: &[Entry]) -> Vec<SortKey> {
+        if results || path.as_os_str().is_empty() {
+            return COLUMNS[5..].to_vec();
+        }
+        let chosen = self.settings.shown.iter().find(|(p, _)| same_path(p, path));
+        chosen.map_or_else(|| usual_columns(entries), |(_, cols)| cols.clone())
+    }
+
+    /// Songs have an order of their own, so that other folders keep theirs.
+    fn sort_in(&self, cols: &[SortKey]) -> (SortKey, bool) {
+        let s = &self.settings;
+        let songs = cols.iter().any(|c| c.of_songs());
+        let own = s.song_sort.filter(|(key, _)| songs && (cols.contains(key) || !key.of_songs()));
+        own.unwrap_or((s.sort, s.descending))
+    }
+
+    pub fn sort_of(&self, at: usize) -> (SortKey, bool) {
+        self.sort_in(&self.tabs[at].cols)
+    }
+
+    fn sort_tab(&mut self, at: usize) {
+        let (key, down) = self.sort_of(at);
+        if !self.tabs[at].is_pc() {
+            self.keep_focus(at, |t| model::sort(&mut t.entries, key, down));
+        }
+    }
+
+    /// Fills in what is known already.
+    fn recall_songs(&self, folder: &Path, entries: &mut [Entry]) {
+        if self.songs.is_empty() {
+            return;
+        }
+        for e in entries.iter_mut().filter(|e| e.song.is_none() && songs::is_song(e)) {
+            let known = self.songs.get(&folder.join(e.name()));
+            e.song = known.filter(|k| (k.0, k.1) == (e.size, e.modified)).map(|k| k.2.clone());
+        }
+    }
+
+    /// Reads the details of songs not known yet, if they are shown.
+    fn read_songs(&mut self, at: usize) {
+        self.tabs[at].reading = None;
+        if !self.tabs[at].cols.iter().any(|c| c.of_songs()) {
+            return;
+        }
+        let path = self.tabs[at].path.clone();
+        let mut entries = std::mem::take(&mut self.tabs[at].entries);
+        self.recall_songs(&path, &mut entries);
+        // Reading a file that is only in the cloud would download it.
+        let new = |e: &&Entry| e.song.is_none() && songs::is_song(e) && !e.is_cloud_only();
+        let files: Vec<_> = entries.iter().filter(new).map(|e| (path.join(e.name()), e.size, e.modified)).collect();
+        self.tabs[at].entries = entries;
+        if files.is_empty() {
+            return;
+        }
+        self.next_id += 1;
+        let (reading, stop) = (self.next_id, Arc::new(AtomicBool::new(false)));
+        self.tabs[at].reading = Some(Reading { id: reading, stop: stop.clone() });
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            songs::read_all(files, &stop, &|found| post(hwnd, Event::Songs { reading, found, done: false }));
+            post(hwnd, Event::Songs { reading, found: Vec::new(), done: true });
+        });
+    }
+
     /// Collapses or opens a group; what follows glides to its new place.
     fn fold_group(&mut self, i: usize) {
         let Some(label) = self.tab().groups.get(i).map(|g| g.label.clone()) else { return };
@@ -3484,6 +3687,8 @@ impl App {
         let by = self.group_of(&self.tabs[at].path);
         let grid = self.settings.grids.iter().any(|p| same_path(p, &self.tabs[at].path));
         self.tabs[at].grid = grid;
+        let t = &self.tabs[at];
+        self.tabs[at].cols = self.columns_for(&t.path, t.results, &t.entries);
         let tab = &mut self.tabs[at];
         let filter = if tab.results { "" } else { &tab.filter };
         tab.shown = model::visible(&tab.entries, filter, self.settings.show_hidden || tab.is_pc());
@@ -3534,6 +3739,7 @@ impl App {
         tab.stop_search();
         tab.generation += 1;
         tab.loading = None;
+        tab.reading = None;
         tab.results = true;
         tab.filter = text.clone();
         tab.entries.clear();
@@ -3606,6 +3812,8 @@ impl App {
         if self.settings.take_shared() && !self.tabs.is_empty() {
             for i in 0..self.tabs.len() {
                 self.keep_focus(i, |_| ());
+                self.read_songs(i);
+                self.sort_tab(i);
             }
             self.folder_shown();
         }
@@ -3748,8 +3956,44 @@ impl Band {
     }
 }
 
-const SORTS: [(SortKey, &str); 4] =
-    [(SortKey::Name, "Name"), (SortKey::Modified, "Date"), (SortKey::Type, "Type"), (SortKey::Size, "Size")];
+const SORTS: [SortKey; 4] = [SortKey::Name, SortKey::Modified, SortKey::Type, SortKey::Size];
+
+fn sort_label(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Modified => "Date",
+        SortKey::Track => "Track number",
+        _ => key.label(),
+    }
+}
+
+/// What the name keeps, at least.
+const NAME_ROOM: f32 = 200.0;
+
+/// The columns of a folder nobody has chosen any for.
+fn usual_columns(entries: &[Entry]) -> Vec<SortKey> {
+    let (songs, plain) = COLUMNS.split_at(5);
+    if songs::mostly(entries) { songs } else { plain }.to_vec()
+}
+
+/// The columns there is room for, from left to right, with their widths.
+fn fitting(wanted: &[SortKey], widths: &[f32; 8], room: f32) -> Vec<(SortKey, f32)> {
+    use SortKey::*;
+    let mut left = room - NAME_ROOM;
+    let mut fits = Vec::new();
+    // The most useful ones first; what comes after the first that doesn't fit goes too.
+    for key in [Title, Artist, Length, Size, Modified, Album, Track, Type].into_iter().filter(|k| wanted.contains(k)) {
+        let w = key.column().map_or(0.0, |i| widths[i]);
+        // Half a pixel of tolerance, as dragging goes exactly to the limit.
+        if w > left + 0.5 {
+            break;
+        }
+        left -= w;
+        fits.push((key, w));
+    }
+    fits.sort_by_key(|(key, _)| key.column());
+    fits
+}
+
 const GROUPS: [(GroupBy, &str); 5] = [
     (GroupBy::None, "None"),
     (GroupBy::Date, "Date"),
@@ -3835,6 +4079,25 @@ mod tests {
             .collect();
         let view = Rect::new(0.0, 100.0, 400.0, 300.0);
         (Geometry { view, cols, cell: (400.0 / cols as f32, 50.0), list: cols == 1, groups: groups.into() }, at)
+    }
+
+    #[test]
+    fn columns_that_fit() {
+        let widths = Settings::default().columns;
+        let keys = |wanted: &[SortKey], room| {
+            let fits = fitting(wanted, &widths, room);
+            assert!(fits.iter().map(|f| f.1).sum::<f32>() <= (room - NAME_ROOM).max(0.0) + 0.5);
+            fits.into_iter().map(|f| f.0.label()).collect::<Vec<_>>().join(" ")
+        };
+        let (songs, plain) = COLUMNS.split_at(5);
+        assert_eq!(keys(songs, 900.0), "# Title Artist Album Length");
+        assert_eq!(keys(songs, 700.0), "Title Artist Album Length");
+        assert_eq!(keys(songs, 600.0), "Title Artist Length");
+        assert_eq!(keys(songs, 100.0), "");
+        assert_eq!(keys(plain, 900.0), "Modified Type Size");
+        assert_eq!(keys(plain, 450.0), "Modified Size");
+        assert_eq!(keys(plain, 300.0), "Size");
+        assert_eq!(keys(&[], 900.0), "");
     }
 
     #[test]

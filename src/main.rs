@@ -1,9 +1,9 @@
 //! Ledge: a small, glass-styled file explorer.
 //!
 //! - `app`: state, input and commands      - `view`: draws each frame
-//! - `gfx`, `theme`, `anim`: drawing, colours and motion
+//! - `gfx`, `glass`, `theme`, `anim`: drawing, colours and motion
 //! - `model`, `settings`, `quick`, `group`, `input`: plain data and logic
-//! - `shell`, `com`, `images`, `undo`, `archive`, `folders`, `update`: everything that talks to Windows
+//! - `shell`, `com`, `images`, `undo`, `archive`, `folders`, `songs`, `update`: everything that talks to Windows
 
 #![windows_subsystem = "windows"]
 
@@ -13,6 +13,7 @@ mod archive;
 mod com;
 mod folders;
 mod gfx;
+mod glass;
 mod group;
 mod images;
 mod input;
@@ -20,6 +21,7 @@ mod model;
 mod quick;
 mod settings;
 mod shell;
+mod songs;
 mod theme;
 mod undo;
 mod update;

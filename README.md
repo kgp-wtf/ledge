@@ -13,7 +13,7 @@ Get either file from the [latest release](https://github.com/kgp-wtf/ledge/relea
 - **Ledge-…-Setup.exe** installs Ledge for you alone, with a Start menu entry
   and an uninstaller. It doesn't need administrator rights.
 - **Ledge-…-Portable.exe** just runs, with nothing to install. You can give it
-  a folder to open: `Ledge-1.5.0-Portable.exe "D:\some\folder"`.
+  a folder to open: `Ledge-1.5.1-Portable.exe "D:\some\folder"`.
 
 The files aren't signed, so Windows may say it protected your PC. If you trust
 this project, choose More info, then Run anyway. You can also build it yourself.
@@ -31,6 +31,11 @@ this project, choose More info, then Run anyway. You can also build it yourself.
   or uninstalling puts them back. Some apps still open Windows Explorer directly.
 - Folders open as a list with details. Switch one to a grid with Ctrl+2 and Ledge
   remembers it for that folder only.
+- **Music folders show their songs' details.** Where most files are sound files, the list
+  has the track number, title, artist, album and length. Click a heading to sort by it;
+  other folders keep their own order.
+- **Choose your columns:** right-click the headings, or use **Columns** in the `...` menu.
+  Ledge remembers them for each folder. In a narrow window it shows those that fit.
 - **Group by** in the `...` menu puts files under headings by date, type, size or name.
   Click a heading to collapse it. Ledge remembers this for each folder; Downloads starts
   grouped by date.
@@ -94,7 +99,7 @@ If `cargo test` says it can't find a path, the project folder's path is too long
 for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
 
 - `app.rs` state, input and commands; `view.rs` draws each frame
-- `gfx.rs`, `theme.rs`, `anim.rs` drawing, colours and motion
+- `gfx.rs`, `glass.rs`, `theme.rs`, `anim.rs` drawing, colours and motion
 - `model.rs`, `settings.rs`, `quick.rs`, `group.rs`, `input.rs` plain data and logic
 - `shell.rs`, `com.rs`, `images.rs`, `undo.rs`, `folders.rs`, `update.rs` everything that talks to Windows
 
@@ -104,3 +109,5 @@ for Windows. Move it somewhere shorter, or set `CARGO_TARGET_DIR`.
 
 Built with [windows-rs](https://github.com/microsoft/windows-rs) by Microsoft and
 [embed-manifest](https://crates.io/crates/embed-manifest), under their own licences.
+
+The glass of menus is based on [rust-glass](https://github.com/MasterKPG/rust-glass) by Mohammad Amara, [MIT](licenses/rust-glass.txt).

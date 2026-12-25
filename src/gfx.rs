@@ -2,6 +2,7 @@
 //! buffer, which is then copied to the window with its alpha, so whatever is
 //! left transparent shows the acrylic behind the window.
 
+use crate::glass;
 use crate::theme::{Color, Palette, BLACK, WHITE};
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -184,6 +185,9 @@ impl Drop for Surface {
     }
 }
 
+/// A sheet of glass, good for the frame it was made in.
+pub struct Glass(ID2D1Bitmap);
+
 /// The painted background, slightly larger than the window.
 struct Backdrop {
     bitmap: ID2D1Bitmap,
@@ -200,6 +204,7 @@ struct Target {
     gradients: RefCell<Vec<(u32, [u32; 2], ID2D1LinearGradientBrush)>>,
     shadows: RefCell<Vec<(u32, ShadowKey, ShadowTile)>>,
     folders: RefCell<Vec<(u32, FolderKey, ID2D1Bitmap)>>,
+    panes: RefCell<Vec<(u32, PaneKey, ID2D1Bitmap)>>,
 }
 
 
@@ -227,6 +232,18 @@ struct FolderKey {
     colors: [u32; 2],
     dark: bool,
     open: bool,
+}
+
+/// A sheet of glass stays the same while this does.
+#[derive(PartialEq)]
+struct PaneKey {
+    w: u32,
+    h: u32,
+    radius: u32,
+    scale: u32,
+    dark: bool,
+    /// What is behind it, made smaller.
+    behind: Vec<u32>,
 }
 
 struct Line {
@@ -354,6 +371,7 @@ fn new_target(factory: &ID2D1Factory, smoothing: &Option<IDWriteRenderingParams>
             gradients: RefCell::default(),
             shadows: RefCell::default(),
             folders: RefCell::default(),
+            panes: RefCell::default(),
         })
     }
 }
@@ -496,7 +514,10 @@ impl Gfx {
         self.place.set(place);
         self.area.set([left, top, right - left, bottom - top]);
         self.hidden.set(0);
-        self.frame.set(self.frame.get().wrapping_add(1));
+        let now = self.frame.get().wrapping_add(1);
+        self.frame.set(now);
+        // Glass that wasn't on screen in the last frame is not kept.
+        t.panes.borrow_mut().retain(|p| now.wrapping_sub(p.0) <= 1);
         self.drawing.set(true);
     }
 
@@ -646,6 +667,71 @@ impl Gfx {
                 t.rt.FillRectangle(&rect_f(self.crisp(r)), &brush);
             }
         }
+    }
+
+    /// Glass for `pane` to draw at `r`, made of what has been painted there so
+    /// far. Call it before `push_fade`: a group that fades can't be read. If
+    /// only part of the window is being repainted, all of `r` must be in it.
+    pub fn glass(&self, r: Rect, radius: f32, p: &Palette) -> Option<Glass> {
+        if self.off() || !r.drawable() || !self.stack.borrow().is_empty() {
+            return None;
+        }
+        let k = self.scale.get();
+        let (w, h) = ((r.w * k).round() as i32, (r.h * k).round() as i32);
+        // Where it starts in the target, which may be only a part of the window.
+        let (x, y) = self.snap(r.x, r.y);
+        let place = self.place.get();
+        let (x, y) = (((x + place.x) * k).round() as i32, ((y + place.y) * k).round() as i32);
+        let [_, _, aw, ah] = self.area.get();
+        let (left, top, right, bottom) = (x.max(0), y.max(0), (x + w).min(aw), (y + h).min(ah));
+        if w < 4 || h < 4 || w > 4096 || h > 4096 || left >= right || top >= bottom {
+            return None;
+        }
+        let t = self.target.borrow();
+        let behind = read(&t.rt, [left, top, right, bottom], |pixels, stride| {
+            let (across, down) = ((right - left) as usize, (bottom - top) as usize);
+            let line = |y: usize| &pixels[y * stride..][..across];
+            if (across, down) == (w as usize, h as usize) {
+                return glass::shrink(line, across, down, glass::cell(k));
+            }
+            // Partly outside the window: the nearest pixels go on.
+            let mut whole = Vec::with_capacity((w * h) as usize);
+            for j in 0..h {
+                let line = line((j + y - top).clamp(0, down as i32 - 1) as usize);
+                whole.extend((0..w).map(|i| line[(i + x - left).clamp(0, across as i32 - 1) as usize]));
+            }
+            glass::shrink(|y| &whole[y * w as usize..], w as usize, h as usize, glass::cell(k))
+        })?;
+        let key = PaneKey { w: w as u32, h: h as u32, radius: radius.to_bits(), scale: k.to_bits(), dark: p.dark, behind };
+        let now = self.frame.get();
+        if let Some(bitmap) = recall(&t.panes, &key, now) {
+            return Some(Glass(bitmap));
+        }
+        let pixels = glass::glass(&key.behind, w as usize, h as usize, radius * k, k, p);
+        let bitmap = upload(&t.rt, key.w, key.h, pixels.as_ptr() as *const u8)?;
+        keep(&t.panes, key, bitmap.clone(), now, 8);
+        Some(Glass(bitmap))
+    }
+
+    /// Draws a sheet of glass, or a plain one if there is none.
+    pub fn pane(&self, glass: Option<&Glass>, r: Rect, radius: f32, p: &Palette) {
+        let Some(Glass(bitmap)) = glass else {
+            self.fill(r, radius, p.menu);
+            return self.stroke(r, radius, p.edge, 1.0);
+        };
+        if self.off() {
+            return;
+        }
+        let k = self.scale.get();
+        let still = self.place.get().s == 1.0;
+        let (x, y) = if still { self.snap(r.x, r.y) } else { (r.x, r.y) };
+        let to = Rect::new(x, y, (r.w * k).round() / k, (r.h * k).round() / k);
+        let mode = if still {
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+        };
+        unsafe { self.target.borrow().rt.DrawBitmap(bitmap, Some(&rect_f(to)), 1.0, mode, None) };
     }
 
     /// A soft shadow around `r`, falling slightly downwards. Nothing is drawn
@@ -1093,6 +1179,32 @@ fn upload(rt: &ID2D1RenderTarget, w: u32, h: u32, data: *const u8) -> Option<ID2
     unsafe { rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, data, w * 4, &props).ok() }
 }
 
+/// Hands `f` the pixels painted so far between left, top, right and bottom, and
+/// the length of a row. The window's buffer only gets them at the end of a
+/// frame, so they are copied from the target.
+fn read<T>(rt: &ID2D1RenderTarget, [left, top, right, bottom]: [i32; 4], f: impl FnOnce(&[u32], usize) -> T) -> Option<T> {
+    let size = D2D_SIZE_U { width: (right - left) as u32, height: (bottom - top) as u32 };
+    let from = D2D_RECT_U { left: left as u32, top: top as u32, right: right as u32, bottom: bottom as u32 };
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: PIXELS,
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: ManuallyDrop::new(None),
+    };
+    unsafe {
+        let context: ID2D1DeviceContext = rt.cast().ok()?;
+        let copy = context.CreateBitmap(size, None, 0, &props).ok()?;
+        copy.CopyFromRenderTarget(None, rt, Some(&from)).ok()?;
+        let map = copy.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+        let stride = map.pitch as usize / 4;
+        let used = stride * (size.height as usize - 1) + size.width as usize;
+        let out = f(std::slice::from_raw_parts(map.bits as *const u32, used), stride);
+        let _ = copy.Unmap();
+        Some(out)
+    }
+}
+
 unsafe fn push_layer(rt: &ID2D1RenderTarget, bounds: D2D_RECT_F, opacity: f32, mask: Option<ID2D1Geometry>) {
     let mut layer = D2D1_LAYER_PARAMETERS {
         contentBounds: bounds,
@@ -1403,4 +1515,106 @@ fn paint_folder(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::palette;
+    use std::time::Instant;
+    use windows_sys::Win32::Graphics::Gdi::{GdiFlush, GetObjectW, DIBSECTION};
+
+    /// A sheet of glass over stripes, and whether it was really glass.
+    fn stripes(g: &Gfx, p: &Palette, r: Rect, fade: f32, part: Rect) -> (Vec<u32>, bool) {
+        g.begin_in(part);
+        g.fill(Rect::new(0.0, 0.0, 900.0, 700.0), 0.0, p.window);
+        for i in 0..20 {
+            let c = Color::hex([0xff2020, 0x20a040, 0xe0b020, 0x3050d0][i % 4]);
+            g.fill(Rect::new(i as f32 * 45.0, 0.0, 40.0, 700.0), 0.0, c);
+        }
+        let glass = g.glass(r, 13.0, p);
+        g.push_fade(fade, 0.0, -8.0 * (1.0 - fade), 0.97 + 0.03 * fade, (r.x, r.y));
+        g.pane(glass.as_ref(), r, 13.0, p);
+        g.end(null_mut());
+        let s = g.surface.borrow();
+        let s = s.as_ref().unwrap();
+        unsafe {
+            GdiFlush();
+            let mut dib: DIBSECTION = std::mem::zeroed();
+            GetObjectW(s.bitmap as _, size_of::<DIBSECTION>() as i32, &mut dib as *mut _ as _);
+            (std::slice::from_raw_parts(dib.dsBm.bmBits as *const u32, (s.w * s.h) as usize).to_vec(), glass.is_some())
+        }
+    }
+
+    #[test]
+    fn glass_shows_what_is_behind() {
+        let g = Gfx::new().unwrap();
+        let all = Rect::new(0.0, 0.0, 900.0, 700.0);
+        for (scale, dark) in [(1.0, true), (1.5, false)] {
+            g.resize((900.0 * scale) as i32, (700.0 * scale) as i32, scale);
+            let p = palette(dark);
+            let r = Rect::new(300.0, 100.0, 268.0, 420.0);
+            let (full, made) = stripes(&g, &p, r, 1.0, all);
+            assert!(made);
+            let at = |b: &[u32], x: f32, y: f32| b[(y * scale) as usize * (900.0 * scale) as usize + (x * scale) as usize];
+            assert_ne!(at(&full, 335.0, 300.0), at(&full, 425.0, 300.0), "not one flat colour");
+            // The same when only that part of the window is painted.
+            let (part, made) = stripes(&g, &p, r, 1.0, Rect::new(280.0, 80.0, 320.0, 470.0));
+            assert!(made);
+            for (x, y) in [(301.0, 300.0), (335.0, 300.0), (425.0, 101.0), (560.0, 510.0)] {
+                assert_eq!(at(&full, x, y), at(&part, x, y), "{x} {y}");
+            }
+            assert!(stripes(&g, &p, r, 0.4, all).1, "fading in");
+            assert!(stripes(&g, &p, r.offset(400.0, 300.0), 1.0, all).1, "partly outside the window");
+        }
+    }
+
+    /// cargo test --release glass_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn glass_speed() {
+        let g = Gfx::new().unwrap();
+        let p = palette(true);
+        for (scale, r) in [
+            (1.0, Rect::new(300.0, 100.0, 268.0, 420.0)),
+            (1.5, Rect::new(300.0, 100.0, 268.0, 420.0)),
+            (1.0, Rect::new(200.0, 500.0, 420.0, 42.0)),
+            (1.5, Rect::new(200.0, 500.0, 420.0, 42.0)),
+        ] {
+            g.resize((900.0 * scale) as i32, (700.0 * scale) as i32, scale);
+            for (name, moving) in [("new backdrop", 1), ("same backdrop", 0)] {
+                let mut times = vec![];
+                for i in 0..200 {
+                    g.begin();
+                    for j in 0..20 {
+                        let c = Color::hex(0x305090 + moving * i * 0x010307 + j * 0x101010);
+                        g.fill(Rect::new(j as f32 * 45.0, 0.0, 40.0, 700.0), 0.0, c);
+                    }
+                    // Painting is queued; don't count the backdrop's own time.
+                    unsafe { _ = g.target.borrow().rt.Flush(None, None) };
+                    let start = Instant::now();
+                    let glass = g.glass(r, 13.0, &p);
+                    let made = start.elapsed();
+                    g.pane(glass.as_ref(), r, 13.0, &p);
+                    unsafe { _ = g.target.borrow().rt.Flush(None, None) };
+                    times.push((start.elapsed(), made));
+                    assert!(glass.is_some());
+                    g.end(null_mut());
+                }
+                times.sort();
+                let ((all, made), slow) = (times[100], times[190].0);
+                println!("{}x{} at {scale}, {name}: {made:?} to make, {all:?} with drawing, 95%: {slow:?}", r.w, r.h);
+            }
+        }
+        for scale in [1.0, 1.5] {
+            let (w, h) = ((268.0 * scale) as usize, (420.0 * scale) as usize);
+            let row: Vec<u32> = (0..w as u32).map(|x| 0xff000000 | x * 0x1357).collect();
+            let start = Instant::now();
+            let small = (0..100).map(|_| glass::shrink(|_| &row, w, h, glass::cell(scale))).last().unwrap();
+            let shrunk = start.elapsed() / 100;
+            let start = Instant::now();
+            let n = (0..100).map(|_| glass::glass(&small, w, h, 13.0 * scale, scale, &p).len()).sum::<usize>();
+            println!("at {scale}: shrink {shrunk:?}, glass {:?} ({n})", start.elapsed() / 100);
+        }
+    }
 }

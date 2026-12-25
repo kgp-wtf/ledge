@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::songs::Song;
+
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::Globalization::{
     GetDateFormatEx, GetTimeFormatEx, LCMapStringEx, DATE_SHORTDATE, LCMAP_SORTKEY,
@@ -44,6 +46,8 @@ pub struct Entry {
     /// The reparse bit is only set for real links, see `list`.
     pub attributes: u32,
     pub drive: Option<Box<Drive>>,
+    /// For sound files, once it has been read.
+    pub song: Option<Arc<Song>>,
 }
 
 impl Entry {
@@ -57,7 +61,7 @@ impl Entry {
             .rposition(|&c| c == b'\\' as u16)
             .map_or(0, |i| i + 1);
         let sort_key = sort_key(&wide[start..end]);
-        Entry { wide, start, sort_key, size, modified, attributes, drive: None }
+        Entry { wide, start, sort_key, size, modified, attributes, drive: None, song: None }
     }
     pub fn is_dir(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
@@ -113,6 +117,46 @@ pub enum SortKey {
     Modified,
     Type,
     Size,
+    Track,
+    Title,
+    Artist,
+    Album,
+    Length,
+}
+
+/// The columns after the name, from left to right.
+pub const COLUMNS: [SortKey; 8] = [
+    SortKey::Track, SortKey::Title, SortKey::Artist, SortKey::Album, SortKey::Length,
+    SortKey::Modified, SortKey::Type, SortKey::Size,
+];
+
+impl SortKey {
+    /// Whether this is about songs.
+    pub fn of_songs(self) -> bool {
+        COLUMNS[..5].contains(&self)
+    }
+    /// What its column is called.
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => "Name",
+            SortKey::Modified => "Modified",
+            SortKey::Type => "Type",
+            SortKey::Size => "Size",
+            SortKey::Track => "#",
+            SortKey::Title => "Title",
+            SortKey::Artist => "Artist",
+            SortKey::Album => "Album",
+            SortKey::Length => "Length",
+        }
+    }
+    /// Numbers line up on the right.
+    pub fn is_number(self) -> bool {
+        matches!(self, SortKey::Track | SortKey::Length | SortKey::Size)
+    }
+    /// Its place in `COLUMNS`; the name has none.
+    pub fn column(self) -> Option<usize> {
+        COLUMNS.iter().position(|c| *c == self)
+    }
 }
 
 /// Lists a folder until `each` returns false. Cloud placeholders carry the
@@ -217,7 +261,7 @@ pub fn search(
 
 /// A byte string that orders names the way the user's language does, ignoring
 /// case and treating digits as numbers ("file2" before "file10").
-fn sort_key(name: &[u16]) -> Box<[u8]> {
+pub fn sort_key(name: &[u16]) -> Box<[u8]> {
     let flags = LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
     let map = |out: *mut u8, len: usize| unsafe {
         LCMapStringEx(
@@ -253,6 +297,34 @@ fn compare_names(a: &Entry, b: &Entry) -> Ordering {
     a.sort_key.cmp(&b.sort_key).then_with(|| a.wide.cmp(&b.wide))
 }
 
+/// Files without the detail come last, whichever direction the sort goes. Songs
+/// of one artist stay in the order of their albums, and those in track order.
+fn compare_songs(a: &Entry, b: &Entry, key: SortKey, descending: bool) -> Ordering {
+    let by = |key: SortKey, down: bool| {
+        let (a, b) = (a.song.as_deref(), b.song.as_deref());
+        let number = |s: Option<&Song>| s.map_or(0, |s| if key == SortKey::Track { s.track } else { s.seconds });
+        let at = match key {
+            SortKey::Title => 0,
+            SortKey::Artist => 1,
+            _ => 2,
+        };
+        let (none, order) = if matches!(key, SortKey::Track | SortKey::Length) {
+            let (a, b) = (number(a), number(b));
+            ((a == 0).cmp(&(b == 0)), a.cmp(&b))
+        } else {
+            let (a, b) = (a.map_or(&[][..], |s| &s.keys[at]), b.map_or(&[][..], |s| &s.keys[at]));
+            (a.is_empty().cmp(&b.is_empty()), a.cmp(&b))
+        };
+        none.then(if down { order.reverse() } else { order })
+    };
+    let first = by(key, descending);
+    match key {
+        SortKey::Artist => first.then_with(|| by(SortKey::Album, false)).then_with(|| by(SortKey::Track, false)),
+        SortKey::Album => first.then_with(|| by(SortKey::Track, false)),
+        _ => first,
+    }
+}
+
 /// Folders always come first, whichever direction the sort goes.
 pub fn sort(entries: &mut [Entry], key: SortKey, descending: bool) {
     let directed = |o: Ordering| if descending { o.reverse() } else { o };
@@ -266,6 +338,9 @@ pub fn sort(entries: &mut [Entry], key: SortKey, descending: bool) {
                 entries[split..].reverse();
             }
         }
+        _ if key.of_songs() => entries.sort_by(|a, b| {
+            b.is_dir().cmp(&a.is_dir()).then_with(|| compare_songs(a, b, key, descending)).then_with(|| compare_names(a, b))
+        }),
         _ => entries.sort_by(|a, b| {
             b.is_dir().cmp(&a.is_dir()).then_with(|| {
                 directed(match key {
@@ -515,6 +590,30 @@ pub fn from_wide(buffer: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorts_songs() {
+        let song = |name: &str, track, artist: &str, album: &str| {
+            let mut e = Entry::new(OsStr::new(name), 1, 0, 0);
+            e.song = Some(Arc::new(Song::new(track, track * 60, String::new(), artist.into(), album.into())));
+            e
+        };
+        let mut all = vec![
+            song("a", 2, "Zoe", "Blue"), song("b", 0, "", ""), song("c", 10, "ann", "X"), song("d", 9, "Ann", "X"),
+            song("e", 1, "Zoe", "Red"), Entry::new(OsStr::new("f"), 1, 0, 0), song("g", 1, "Zoe", "Blue"),
+            Entry::new(OsStr::new("z"), 0, 0, FILE_ATTRIBUTE_DIRECTORY),
+        ];
+        let mut order = |key, down| {
+            sort(&mut all, key, down);
+            all.iter().map(Entry::file_name).collect::<String>()
+        };
+        assert_eq!(order(SortKey::Artist, false), "zdcgaebf");
+        assert_eq!(order(SortKey::Artist, true), "zgaedcbf");
+        assert_eq!(order(SortKey::Album, false), "zgaedcbf");
+        assert_eq!(order(SortKey::Track, false), "zegadcbf");
+        assert_eq!(order(SortKey::Length, true), "zcdaegbf");
+        assert_eq!(order(SortKey::Title, true), "zabcdefg");
+    }
 
     #[test]
     fn start_folders() {
